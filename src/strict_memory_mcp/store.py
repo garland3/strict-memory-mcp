@@ -814,7 +814,9 @@ class Store:
         params: list = [tenant]
         where = ["m.tenant = ?", "m.created_at <= ?"]
         params.append(at_s)
-        if not include_expired:
+        if not include_expired and not as_of:
+            # With an explicit as_of the expiry that mattered is the one in force
+            # then, which only the revision snapshot knows; filter after fetching.
             where.append("(m.expires_at IS NULL OR m.expires_at > ?)")
             params.append(at_s)
         if not include_invalidated:
@@ -828,6 +830,8 @@ class Store:
             )
             params.extend(wanted)
         expr = fts_query(query) if query else ""
+        # Over-fetch when a post-filter may drop rows, so limit still fills.
+        fetch = limit * 4 + 1 if as_of else limit + 1
         if expr:
             weights = "10.0, 6.0, 0.0" if scope == "summary" else "10.0, 6.0, 1.0"
             sql = (
@@ -836,18 +840,18 @@ class Store:
                 + " AND ".join(where)
                 + " ORDER BY rank, m.updated_at DESC LIMIT ?"
             )
-            rows = self.conn.execute(sql, [expr, *params, limit + 1]).fetchall()
+            rows = self.conn.execute(sql, [expr, *params, fetch]).fetchall()
             if scope == "summary":
                 # bm25 weight 0 on body still lets a body-only hit through the MATCH; drop those.
                 rows = [r for r in rows if r["rank"] < 0]
         else:
             sql = "SELECT m.*, 0 AS rank FROM memories m WHERE " + " AND ".join(where) + " ORDER BY m.updated_at DESC LIMIT ?"
-            rows = self.conn.execute(sql, [*params, limit + 1]).fetchall()
-        truncated = len(rows) > limit
-        rows = rows[:limit]
+            rows = self.conn.execute(sql, [*params, fetch]).fetchall()
         # The SQL predicates use the current row; re-check against the snapshot
-        # at ``at`` so an expiry that was later extended still reads as it was.
+        # at ``at`` so an expiry that was later changed still reads as it was.
         results = [b for b in (self._brief(r, at) for r in rows) if self._visible(b["status"], include_expired, include_invalidated)]
+        truncated = len(results) > limit
+        results = results[:limit]
         if expand and results:
             seen = {r["id"] for r in results}
             extra = []

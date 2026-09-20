@@ -291,6 +291,14 @@ def test_time_travel_reconstructs_revisions(store):
     assert store.search_memories("", now=NOW + timedelta(days=6, hours=1))["results"] == []
 
 
+def test_as_of_uses_the_expiry_in_force_then(store):
+    seed_topics(store)
+    write(store, expires_at="30d")
+    store.edit_memory("", 1, expires_at="1d", now=NOW + timedelta(days=5))  # shortened later
+    assert [r["id"] for r in store.search_memories("", as_of=fmt(NOW + timedelta(days=2)), now=NOW + timedelta(days=10))["results"]] == [1]
+    assert store.search_memories("", now=NOW + timedelta(days=10))["results"] == []
+
+
 def test_expand_respects_lifecycle_filters(store):
     seed_topics(store)
     write(store)
