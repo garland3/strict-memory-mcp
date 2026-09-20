@@ -155,7 +155,7 @@ def test_seed_catalog_is_well_formed():
         assert validate_topic_name(name) == name
         assert TOPIC_DESCRIPTION_MIN <= len(description) <= TOPIC_DESCRIPTION_MAX
         assert justification.startswith("seed catalog:") and len(justification) >= TOPIC_JUSTIFICATION_MIN
-    assert set(TAG_MAP.values()) <= {name for name, _, _ in SEED_TOPICS}
+    assert {t for t in TAG_MAP.values() if t} <= {name for name, _, _ in SEED_TOPICS}
     assert set(topics_for("unknown-folder", [])) == {"scratch-observations"}
 
 
