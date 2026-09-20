@@ -184,6 +184,15 @@ def fts_query(query: str) -> str:
     return " OR ".join(parts)
 
 
+def _stem(token: str) -> str:
+    """Crude suffix stripper so 'ports'/'porting'/'ported' meet 'port'; only words longer than 4 chars."""
+    if len(token) > 4:
+        for suffix in ("ing", "ed", "s"):
+            if token.endswith(suffix):
+                return token[: -len(suffix)]
+    return token
+
+
 # ---------------------------------------------------------------------------
 # Schema
 
@@ -205,6 +214,8 @@ CREATE TABLE IF NOT EXISTS topics (
     description   TEXT NOT NULL,
     justification TEXT NOT NULL,
     created_at    TEXT NOT NULL,
+    merged_into   INTEGER REFERENCES topics(id),
+    merged_at     TEXT,
     UNIQUE (tenant, name)
 );
 CREATE TABLE IF NOT EXISTS memories (
@@ -287,6 +298,16 @@ class Store:
         self.conn.execute("PRAGMA synchronous = FULL")
         self.conn.executescript(_SCHEMA)
         self._migrate()
+        # Databases created before merge_topics existed lack the merge columns; add them idempotently
+        # (fresh databases already have them from _SCHEMA, so the ALTER raises and is ignored).
+        for stmt in (
+            "ALTER TABLE topics ADD COLUMN merged_into INTEGER REFERENCES topics(id)",
+            "ALTER TABLE topics ADD COLUMN merged_at TEXT",
+        ):
+            try:
+                self.conn.execute(stmt)
+            except sqlite3.OperationalError:
+                pass
 
     def close(self) -> None:
         self.conn.close()
@@ -347,7 +368,7 @@ class Store:
             FROM topics t
             LEFT JOIN memory_topics mt ON mt.topic_id = t.id AND mt.removed_at IS NULL
             LEFT JOIN memories m ON m.id = mt.memory_id
-            WHERE t.tenant = ?
+            WHERE t.tenant = ? AND t.merged_into IS NULL
             GROUP BY t.id ORDER BY t.name
             """,
             (fmt(now), tenant),
@@ -369,7 +390,9 @@ class Store:
         return out
 
     def _topic_rows(self, tenant: str) -> list[sqlite3.Row]:
-        return self.conn.execute("SELECT id, name, description FROM topics WHERE tenant = ?", (tenant,)).fetchall()
+        return self.conn.execute(
+            "SELECT id, name, description FROM topics WHERE tenant = ? AND merged_into IS NULL", (tenant,)
+        ).fetchall()
 
     @_synchronized
     def similar_topics(self, tenant: str, name: str, description: str = "") -> list[dict]:
@@ -431,6 +454,145 @@ class Store:
         )
         return {"name": slug, "description": desc, "created_at": fmt(now), "compared_against": [h["name"] for h in near]}
 
+    @_synchronized
+    def suggest_topics(self, tenant: str, text: str, limit: int = 5) -> list[dict]:
+        """Existing topics that could cover a proposed memory. Call before create_topic.
+
+        Scores every topic of the tenant against ``text`` (the summary and/or description you are about to
+        file) two ways, mixed half and half: word overlap between the text and the topic's name and
+        description (stopwords removed, crude stemming), and FTS evidence — of the tenant's active
+        memories that textually match ``text`` (top 20 by bm25), how many sit in the topic. Returns
+        [{name, description, score, why, active_count}] best first, only score > 0, at most ``limit``.
+        """
+        seen: dict[str, str] = {}
+        for tok in re.findall(r"[a-z0-9]+", text.lower()):
+            if tok not in _STOPWORDS and len(tok) > 1:
+                seen.setdefault(_stem(tok), tok)
+        topics = self._topic_rows(tenant)
+        if not topics or not seen:
+            return []
+        now_s = fmt(utcnow())
+        hits: dict[int, int] = {}
+        n_hits = 0
+        expr = fts_query(text)
+        if expr:
+            ids = [
+                int(r["id"])
+                for r in self.conn.execute(
+                    "SELECT m.id FROM memories_fts f JOIN memories m ON m.id = f.rowid"
+                    " WHERE memories_fts MATCH ? AND m.tenant = ? AND m.invalidated_at IS NULL"
+                    " AND (m.expires_at IS NULL OR m.expires_at > ?) ORDER BY rank LIMIT 20",
+                    (expr, tenant, now_s),
+                ).fetchall()
+            ]
+            n_hits = len(ids)
+            if ids:
+                placeholders = ",".join("?" for _ in ids)
+                for r in self.conn.execute(
+                    f"SELECT topic_id, COUNT(*) AS n FROM memory_topics WHERE memory_id IN ({placeholders}) GROUP BY topic_id", ids
+                ):
+                    hits[int(r["topic_id"])] = int(r["n"])
+        active = {
+            int(r["topic_id"]): int(r["n"])
+            for r in self.conn.execute(
+                "SELECT mt.topic_id AS topic_id, COUNT(*) AS n FROM memory_topics mt JOIN memories m ON m.id = mt.memory_id"
+                " WHERE m.tenant = ? AND m.invalidated_at IS NULL AND (m.expires_at IS NULL OR m.expires_at > ?)"
+                " GROUP BY mt.topic_id",
+                (tenant, now_s),
+            )
+        }
+        out = []
+        for t in topics:
+            topic_tokens = {_stem(tok) for tok in t["name"].split("-")}
+            topic_tokens |= {_stem(tok) for tok in re.findall(r"[a-z0-9]+", t["description"].lower()) if tok not in _STOPWORDS}
+            shared = seen.keys() & topic_tokens
+            score = 0.5 * len(shared) / len(seen) + 0.5 * hits.get(t["id"], 0) / max(1, n_hits)
+            if score <= 0:
+                continue
+            why = []
+            if shared:
+                why.append("shares words: " + ", ".join(sorted(seen[s] for s in shared)[:3]))
+            if hits.get(t["id"]):
+                why.append(f"{hits[t['id']]} matching memories")
+            out.append(
+                {
+                    "name": t["name"],
+                    "description": t["description"],
+                    "score": round(score, 3),
+                    "why": "; ".join(why),
+                    "active_count": active.get(t["id"], 0),
+                }
+            )
+        out.sort(key=lambda s: (-s["score"], s["name"]))
+        return out[:limit]
+
+    @_synchronized
+    def merge_topics(self, tenant: str, source: str, target: str, reason: str, now: datetime | None = None) -> dict:
+        """Fold topic ``source`` into ``target`` to repair topic drift. Call instead of writing near-duplicates.
+
+        Every memory of ``source`` not already in ``target`` moves over (each move bumps the memory's
+        revision with an 'edit:topics' note); memories already in the target are left alone so they keep
+        their minimum topic count. The source topic is not deleted: it is marked merged, disappears from
+        the topic list, suggestions and the graph, and writes naming it are redirected to the target.
+        """
+        now = now or utcnow()
+        reason = validate_reason(reason, "reason")
+        src, tgt = source.strip().lower(), target.strip().lower()
+        if src == tgt:
+            raise StoreError(f"cannot merge topic '{src}' into itself; name two different topics")
+        srow = self._topic_or_merged(tenant, src, "source")
+        trow = self._topic_or_merged(tenant, tgt, "target")
+        self._begin()
+        try:
+            memberships = [int(r["memory_id"]) for r in self.conn.execute(
+                "SELECT memory_id FROM memory_topics WHERE topic_id = ? AND removed_at IS NULL", (srow["id"],)
+            ).fetchall()]
+            in_target = {int(r["memory_id"]) for r in self.conn.execute(
+                "SELECT memory_id FROM memory_topics WHERE topic_id = ? AND removed_at IS NULL", (trow["id"],)
+            ).fetchall()}
+            moved_ids = [mid for mid in memberships if mid not in in_target]
+            note = f"merged topic {src} into {tgt}: {reason}"
+            # Membership is versioned: close the source row and open a target row, so an
+            # as_of read from before the merge still shows the memory under the old topic.
+            self.conn.execute(
+                "UPDATE memory_topics SET removed_at = ? WHERE topic_id = ? AND removed_at IS NULL", (fmt(now), srow["id"])
+            )
+            for mid in moved_ids:
+                self.conn.execute(
+                    "INSERT OR REPLACE INTO memory_topics (memory_id, topic_id, added_at) VALUES (?, ?, ?)", (mid, trow["id"], fmt(now))
+                )
+                self.conn.execute(
+                    "UPDATE memories SET updated_at = ?, revision = revision + 1 WHERE id = ?", (fmt(now), mid)
+                )
+                self._record_revision(mid, "edit:topics", note, now)
+                self._fts_upsert(mid)
+            self.conn.execute("UPDATE topics SET merged_into = ?, merged_at = ? WHERE id = ?", (trow["id"], fmt(now), srow["id"]))
+            self._commit()
+        except Exception:
+            self._rollback()
+            raise
+        return {
+            "source": src,
+            "target": tgt,
+            "moved": len(moved_ids),
+            "already_in_target": len(memberships) - len(moved_ids),
+            "merged_at": fmt(now),
+        }
+
+    def _topic_or_merged(self, tenant: str, name: str, role: str) -> sqlite3.Row:
+        row = self.conn.execute(
+            "SELECT t.id, t.name, t.merged_at, s.name AS successor FROM topics t LEFT JOIN topics s ON s.id = t.merged_into"
+            " WHERE t.tenant = ? AND t.name = ?",
+            (tenant, name),
+        ).fetchone()
+        if row is None:
+            raise StoreError(
+                f"{role} topic '{name}' does not exist; call list_topics, or create_topic if nothing fits"
+            )
+        if row["merged_at"] is not None:
+            raise StoreError(f"topic '{name}' was merged into '{row['successor']}' on {row['merged_at']}; use '{row['successor']}'")
+        return row
+
     def _resolve_topics(self, tenant: str, names: Iterable[str]) -> list[sqlite3.Row]:
         wanted: list[str] = []
         for n in names:
@@ -448,6 +610,15 @@ class Store:
         if missing:
             hints = []
             for m in missing:
+                merged = self.conn.execute(
+                    "SELECT t.merged_at, s.name AS successor FROM topics t JOIN topics s ON s.id = t.merged_into"
+                    " WHERE t.tenant = ? AND t.name = ? AND t.merged_into IS NOT NULL",
+                    (tenant, m),
+                ).fetchone()
+                if merged is not None:
+                    raise StoreError(
+                        f"topic '{m}' was merged into '{merged['successor']}' on {merged['merged_at']}; use '{merged['successor']}'"
+                    )
                 close = difflib.get_close_matches(m, list(by_name), n=3, cutoff=0.5)
                 hints.append(f"'{m}'" + (f" (did you mean {', '.join(close)}?)" if close else ""))
             raise StoreError(
@@ -1160,7 +1331,7 @@ class Store:
                 FROM memory_topics x JOIN memory_topics y ON x.memory_id = y.memory_id AND x.topic_id < y.topic_id
                 JOIN topics a ON a.id = x.topic_id JOIN topics b ON b.id = y.topic_id
                 JOIN memories m ON m.id = x.memory_id
-                WHERE x.removed_at IS NULL AND y.removed_at IS NULL AND a.tenant = :tenant {active_clause()}
+                WHERE x.removed_at IS NULL AND y.removed_at IS NULL AND a.tenant = :tenant AND a.merged_into IS NULL AND b.merged_into IS NULL {active_clause()}
                 GROUP BY a.name, b.name ORDER BY n DESC, a.name, b.name
                 """,
                 {"tenant": tenant, "now": fmt(now)},

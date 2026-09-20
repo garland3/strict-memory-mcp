@@ -155,6 +155,34 @@ def create_topic(
     return _dump(get_store().create_topic(_tenant(_atlas_user), name, description, justification))
 
 
+@_guard
+def suggest_topics(
+    text: Annotated[str, Field(description="The summary and/or description you are about to file")],
+    limit: Annotated[int, Field(ge=1, le=20, description="Max suggestions to return")] = 5,
+    _atlas_user: _AtlasUser = None,
+) -> str:
+    """Find existing topics that could cover a proposed memory. Call before create_topic.
+
+    Scores each topic by shared words with its name and description, and by how many active memories that
+    match the text already sit in it. Returns [{name, description, score, why, active_count}], best first.
+    """
+    return _dump(get_store().suggest_topics(_tenant(_atlas_user), text, limit))
+
+
+@_guard
+def merge_topics(
+    source: Annotated[str, Field(description="Topic to fold away")],
+    target: Annotated[str, Field(description="Topic that absorbs the source's memories")],
+    reason: Annotated[str, Field(description="Why both are one concern (at least 10 chars); kept in every revision note")],
+    _atlas_user: _AtlasUser = None,
+) -> str:
+    """Repair topic drift by merging source into target: every memory of source gains target (memories
+    already there are left alone), each move is recorded as a revision, and the source topic is hidden
+    from the topic list and graph while writes naming it are redirected to the target. Nothing is deleted.
+    """
+    return _dump(get_store().merge_topics(_tenant(_atlas_user), source, target, reason))
+
+
 # ---------------------------------------------------------------------------
 # Memories
 
@@ -358,6 +386,7 @@ def memory_graph(
 
 _READ_TOOLS = {
     "list_topics": list_topics,
+    "suggest_topics": suggest_topics,
     "read_memory": read_memory,
     "search_memories": search_memories,
     "expiring_memories": expiring_memories,
@@ -365,6 +394,7 @@ _READ_TOOLS = {
 }
 _WRITE_TOOLS = {
     "create_topic": create_topic,
+    "merge_topics": merge_topics,
     "write_memory": write_memory,
     "edit_memory": edit_memory,
     "append_memory": append_memory,
@@ -418,7 +448,7 @@ def register_tools(cfg: ServerConfig | None = None) -> None:
         mcp.tool(adapt(fn), name=name, annotations={"readOnlyHint": True})
     if not cfg.read_only:
         for name, fn in _WRITE_TOOLS.items():
-            mcp.tool(adapt(fn), name=name, annotations={"destructiveHint": name == "invalidate_memory"})
+            mcp.tool(adapt(fn), name=name, annotations={"destructiveHint": name in ("invalidate_memory", "merge_topics")})
 
 
 register_tools()

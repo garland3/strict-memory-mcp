@@ -23,7 +23,7 @@ def test_stdio_handshake(tmp_path):
             return sorted(t.name for t in await c.list_tools())
 
     names = asyncio.run(run())
-    assert "search_memories" in names and len(names) == 11
+    assert "search_memories" in names and len(names) == 13
 
 
 def test_multi_tenant_refuses_http(tmp_path):

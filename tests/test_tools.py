@@ -61,8 +61,9 @@ async def test_schema_has_no_tenant_param_in_single_tenant_mode():
     async with Client(server.mcp) as c:
         tools = {t.name: t for t in await c.list_tools()}
         assert set(tools) == {
-            "list_topics", "create_topic", "write_memory", "read_memory", "search_memories", "edit_memory",
-            "append_memory", "invalidate_memory", "link_memories", "expiring_memories", "memory_graph",
+            "list_topics", "suggest_topics", "create_topic", "merge_topics", "write_memory", "read_memory",
+            "search_memories", "edit_memory", "append_memory", "invalidate_memory", "link_memories",
+            "expiring_memories", "memory_graph",
         }
         for t in tools.values():
             assert "_atlas_user" not in t.inputSchema.get("properties", {}), t.name
@@ -84,7 +85,7 @@ async def test_read_only_registers_only_readers(cfg):
     cfg.read_only = True
     server.register_tools(cfg)
     async with Client(server.mcp) as c:
-        assert {t.name for t in await c.list_tools()} == {"list_topics", "read_memory", "search_memories", "expiring_memories", "memory_graph"}
+        assert {t.name for t in await c.list_tools()} == {"list_topics", "suggest_topics", "read_memory", "search_memories", "expiring_memories", "memory_graph"}
 
 
 def test_instructions_prime_topics():
