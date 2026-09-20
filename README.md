@@ -34,6 +34,8 @@ All policy constants live at the top of `store.py`.
 |---|---|
 | `list_topics(query?)` | the strict topic list with memory and active counts |
 | `create_topic(name, description, justification)` | add a topic; rejects near-duplicates unless justified |
+| `suggest_topics(text, limit?)` | existing topics that fit a proposed memory; call before `create_topic` |
+| `merge_topics(source, target, reason)` | fold one topic into another; revisions recorded, source hidden and redirected to the target |
 | `write_memory(summary, body, topics, expires_at?, confidence?, links?)` | create; `links` are `relation:id` strings |
 | `read_memory(memory_id, include_history?, as_of?)` | full memory with status, links, optional revision log; `as_of` rewinds it |
 | `search_memories(query?, topics?, as_of?, include_expired?, include_invalidated?, scope?, expand?, limit?)` | see below |
@@ -44,7 +46,7 @@ All policy constants live at the top of `store.py`.
 | `expiring_memories(within?)` | active memories expiring inside the horizon, soonest first |
 | `memory_graph(topic?, memory_id?, depth?, include_inactive?)` | graph view as `{nodes, edges, mermaid}` |
 
-`--read-only` registers only the first, fourth, fifth, tenth and eleventh.
+`--read-only` registers list_topics, suggest_topics, read_memory, search_memories, expiring_memories, memory_graph.
 
 ### Search
 
