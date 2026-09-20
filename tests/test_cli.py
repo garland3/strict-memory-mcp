@@ -24,3 +24,12 @@ def test_stdio_handshake(tmp_path):
 
     names = asyncio.run(run())
     assert "search_memories" in names and len(names) == 11
+
+
+def test_multi_tenant_refuses_http(tmp_path):
+    res = subprocess.run(
+        [sys.executable, "-m", "strict_memory_mcp", "--db", str(tmp_path / "c.db"), "--multi-tenant", "--http", "--port", "0"],
+        capture_output=True, text=True,
+    )
+    assert res.returncode == 2
+    assert "requires the stdio transport" in res.stderr

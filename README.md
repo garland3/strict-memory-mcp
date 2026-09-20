@@ -115,6 +115,14 @@ shared tenant.
 Without the flag the parameter does not exist in any schema and the server is
 single-tenant.
 
+This is namespacing for the trusted-backend case, not authentication: the
+server believes whatever `_atlas_user` it is handed, so whoever can speak to
+the process directly can name any tenant. That is why `--multi-tenant` is only
+accepted with the stdio transport (the CLI refuses it with `--http`): a stdio
+server is reachable only by the process that spawned it. Put an authenticating
+proxy in front and lift that check if a multi-tenant HTTP deployment is ever
+needed.
+
 ATLAS `mcp.json` entry used on the host:
 
 ```json

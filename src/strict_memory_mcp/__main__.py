@@ -37,8 +37,13 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> None:
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
     transport = "http" if args.http else ("stdio" if args.stdio else args.transport)
+    if args.multi_tenant and transport == "http":
+        # _atlas_user is an injected parameter, not authentication: it is only
+        # safe when the sole client is the trusted backend that spawned us.
+        parser.error("--multi-tenant requires the stdio transport (the injected _atlas_user is not an auth boundary over HTTP)")
     cfg = ServerConfig(
         db_path=args.db.expanduser().resolve(),
         read_only=args.read_only,
