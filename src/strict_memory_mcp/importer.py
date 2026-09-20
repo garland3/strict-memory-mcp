@@ -24,7 +24,7 @@ SOURCE_ROOT = "basic-memory"
 # tag -> seed topic name. Covers every tag that occurs twice or more across the
 # operator's basic-memory corpus; single-use tags contribute nothing (the
 # folder default still applies).
-TAG_MAP: dict[str, str] = {
+TAG_MAP: dict[str, str | None] = {
     # Atlas family
     "atlas": "atlas-platform",
     "atlas-prod": "atlas-platform",
@@ -59,7 +59,7 @@ TAG_MAP: dict[str, str] = {
     "image": "eigenatom",
     "consult": "eigenatom",
     # Subagent orchestration
-    "workflow": "subagent-workflows",
+    "workflow": None,  # on 85 of 118 notes: too generic to carry meaning; the folder and other tags decide
     "subagents": "subagent-workflows",
     "subagent": "subagent-workflows",
     "tmux": "subagent-workflows",
@@ -209,7 +209,7 @@ def topics_for(folder: str, tags: list[str]) -> list[str]:
     """Seed topics for a note: tag map hits plus the folder default, deduped."""
     mapped: list[str] = []
     for tag in tags:
-        topic = TAG_MAP.get(tag.strip())
+        topic = TAG_MAP.get(tag.strip())  # None = known but deliberately ignored
         if topic and topic not in mapped:
             mapped.append(topic)
     default = FOLDER_DEFAULTS.get(folder, "scratch-observations")
