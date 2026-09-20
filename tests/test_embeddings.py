@@ -101,3 +101,54 @@ def test_openai_request_shape(monkeypatch):
         "auth": "Bearer secret",
         "timeout": 7,
     }
+
+
+# --- backend selection and the local CPU backend ---------------------------
+
+
+class _Cfg:
+    def __init__(self, **kw):
+        self.__dict__.update(kw)
+
+
+def test_backend_selection(monkeypatch):
+    from strict_memory_mcp import embeddings as e
+
+    for var in ("STRICT_MEMORY_EMBED_API_KEY", "OPENAI_API_KEY", "STRICT_MEMORY_EMBED_BACKEND", "STRICT_MEMORY_EMBED_MODEL"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setattr(e, "local_available", lambda: False)
+    assert e.embedder_from_env(_Cfg()) is None  # auto, nothing installed, no key
+    monkeypatch.setenv("OPENAI_API_KEY", "k")
+    assert isinstance(e.embedder_from_env(_Cfg()), e.OpenAICompatibleEmbedder)
+    monkeypatch.setattr(e, "local_available", lambda: True)
+    emb = e.embedder_from_env(_Cfg())
+    assert isinstance(emb, e.LocalEmbedder) and emb.model == e.LOCAL_DEFAULT_MODEL  # local wins in auto
+    assert isinstance(e.embedder_from_env(_Cfg(embed_backend="openai", embed_model="m")), e.OpenAICompatibleEmbedder)
+    assert e.embedder_from_env(_Cfg(embed_backend="none")) is None
+    assert e.embedder_from_env(_Cfg(no_embed=True)) is None
+    monkeypatch.setattr(e, "local_available", lambda: False)
+    with pytest.raises(ValueError, match="fastembed"):
+        e.embedder_from_env(_Cfg(embed_backend="local"))
+    with pytest.raises(ValueError, match="one of"):
+        e.embedder_from_env(_Cfg(embed_backend="gpu"))
+
+
+def test_local_embedder_is_lazy_and_paraphrase_aware():
+    pytest.importorskip("fastembed")
+    from strict_memory_mcp.embeddings import LocalEmbedder
+
+    emb = LocalEmbedder()
+    assert emb._impl is None  # constructing must not load the model
+    a, b, c = emb.embed(
+        [
+            "Traefik takes over port 8080 on this host.",
+            "The ingress proxy owns TCP 8080 including loopback.",
+            "The user prefers journal notes in Evernote.",
+        ]
+    )
+    assert emb.dim == len(a) == 384
+
+    def cos(x, y):
+        return sum(p * q for p, q in zip(x, y))
+
+    assert cos(a, b) > cos(a, c)

@@ -38,6 +38,9 @@ def build_parser() -> argparse.ArgumentParser:
                         help="Seed the starter topic catalog for --tenant, print counts as JSON and exit")
     parser.add_argument("--import-basic-memory", type=Path, default=None, metavar="DIR",
                         help="Import basic-memory notes from DIR for --tenant, print counts as JSON and exit")
+    parser.add_argument("--embed-backend", choices=("auto", "local", "openai", "none"),
+                        default=os.environ.get("STRICT_MEMORY_EMBED_BACKEND", "auto"),
+                        help="auto: local (fastembed on CPU) if installed, else openai if a key is set, else none")
     parser.add_argument("--embed-url", default=os.environ.get("STRICT_MEMORY_EMBED_URL"), help="OpenAI-compatible embedding API base URL")
     parser.add_argument("--embed-model", default=os.environ.get("STRICT_MEMORY_EMBED_MODEL"), help="Embedding model name")
     parser.add_argument(
@@ -61,6 +64,7 @@ def main(argv: list[str] | None = None) -> None:
         multi_tenant=args.multi_tenant,
         host=args.host,
         port=args.port,
+        embed_backend=args.embed_backend,
         embed_url=args.embed_url,
         embed_model=args.embed_model,
         no_embed=args.no_embed,

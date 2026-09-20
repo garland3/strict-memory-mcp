@@ -13,6 +13,7 @@ class ServerConfig:
     multi_tenant: bool = False
     host: str = "127.0.0.1"
     port: int = 8104
+    embed_backend: str | None = None  # auto | local | openai | none
     embed_url: str | None = None
     embed_model: str | None = None
     no_embed: bool = False

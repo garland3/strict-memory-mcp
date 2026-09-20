@@ -17,6 +17,9 @@ dependencies = [
 Homepage = "https://github.com/garland3/strict-memory-mcp"
 
 [project.optional-dependencies]
+local = [
+    "fastembed>=0.7",
+]
 dev = [
     "pytest>=8",
     "pytest-asyncio>=0.24",

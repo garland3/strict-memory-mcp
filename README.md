@@ -107,7 +107,26 @@ neighbourhood.
 
 #### Semantic ranking
 
-Set `STRICT_MEMORY_EMBED_API_KEY` (or `OPENAI_API_KEY`) to enable optional semantic retrieval. The configured OpenAI-compatible embedding model is fused with bm25 using reciprocal-rank fusion; without a key, search remains bm25/recency-only. Use `--embed-url`, `--embed-model`, or `--no-embed` to configure it, and `--backfill-embeddings` to populate embeddings for existing memories.
+When an embedder is available, each query is also matched by cosine similarity
+against a stored vector per memory (summary, topic names, first 500 chars of
+body) and the two rankings are fused with reciprocal rank fusion, so a
+paraphrase finds the memory even when no keyword overlaps. Without an embedder,
+search is bm25/recency only, exactly as before.
+
+Backends, chosen by `--embed-backend` / `STRICT_MEMORY_EMBED_BACKEND`:
+
+| backend | what | needs |
+|---|---|---|
+| `local` (default when installed) | `BAAI/bge-small-en-v1.5` on CPU via fastembed (ONNX, no torch); 384 dims, ~130 MB downloaded once to `~/.cache/strict-memory-mcp/fastembed`, a few ms per memory | `pip install 'strict-memory-mcp[local]'` |
+| `openai` | any OpenAI-compatible `/v1/embeddings` endpoint | `STRICT_MEMORY_EMBED_API_KEY` (or `OPENAI_API_KEY`), `--embed-url`, `--embed-model` |
+| `none` | keyword only | nothing |
+
+`auto` picks `local` if fastembed is importable, else `openai` if a key is set,
+else `none`. The model loads lazily on the first write or search, so startup
+stays instant. Embedding is best-effort after the write commits and never fails
+a write; `--backfill-embeddings` fills in anything missing or embedded with a
+different model. Vectors are compared in pure Python, which is fine below tens
+of thousands of memories.
 
 ### Graph
 
