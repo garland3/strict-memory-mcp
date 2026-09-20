@@ -792,6 +792,21 @@ class Store:
         ]
 
     @_synchronized
+    def has_body_prefix(self, tenant: str, prefix: str) -> bool:
+        """True when any memory of ``tenant`` has a body starting with ``prefix``.
+
+        Exists for idempotent imports (the basic-memory importer tags each note
+        with a source marker line and asks this before re-importing), so callers
+        never reach into the connection from outside.
+        """
+        escaped = prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        row = self.conn.execute(
+            "SELECT 1 FROM memories WHERE tenant = ? AND body LIKE ? ESCAPE '\\' LIMIT 1",
+            (tenant, escaped + "%"),
+        ).fetchone()
+        return row is not None
+
+    @_synchronized
     def search_memories(
         self,
         tenant: str,

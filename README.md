@@ -178,6 +178,36 @@ ATLAS `mcp.json` entry used on the host:
 }
 ```
 
+## Cold start and import
+
+A fresh tenant has zero topics, so the model's first `write_memory` would fail on the two-topic rule. Two mechanisms fix that:
+
+- **Seed catalog.** On a tenant's first tool call the server silently runs
+  `ensure_seeded` (see `src/strict_memory_mcp/seed.py`), which creates any
+  missing topic from a curated starter set of 16 (`atlas-platform`,
+  `mcp-servers`, `eigenatom`, `subagent-workflows`, `github-and-git`,
+  `kubernetes-operations`, `ai-coding-agents`, `personal-people`,
+  `user-preferences`, `journal-notes`, `household-groceries`, `side-projects`,
+  `cloud-providers`, `access-control`, `data-stores`, `scratch-observations`).
+  The names share no hyphen tokens and the descriptions stay lexically apart,
+  so they pass the near-duplicate guard; a seed that collides with a topic the
+  model already created is skipped, not fatal. It costs one `list_topics` call
+  once everything exists. `--seed` runs it from the CLI and prints the count.
+- **basic-memory import.** `--import-basic-memory DIR` (or
+  `import_basic_memory` in `src/strict_memory_mcp/importer.py`) loads existing
+  basic-memory notes (Markdown + YAML front matter, parsed by hand) into the
+  store so a tenant starts full instead of empty. Each note keeps its front
+  matter `created` (and a past `expires` imports as already-expired), the body
+  is preserved under a `<!-- source: basic-memory/<relative path> -->` marker
+  line, and topics come from a tag-to-topic map plus the note's folder default.
+  The import is idempotent: a note whose source marker is already present is
+  skipped. Both flags print their counts as JSON and exit.
+
+```bash
+uv run strict-memory-mcp --db /tmp/x.db --tenant garland3@gmail.com --seed
+uv run strict-memory-mcp --db /tmp/x.db --tenant garland3@gmail.com --import-basic-memory ~/ATLAS-GROUP/basic-memory/memory/garland3_gmail_com
+```
+
 ## Design notes
 
 - **Summary-first ranking** is deliberate. The summary is the one field the
