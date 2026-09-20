@@ -299,6 +299,18 @@ def test_as_of_uses_the_expiry_in_force_then(store):
     assert store.search_memories("", now=NOW + timedelta(days=10))["results"] == []
 
 
+def test_as_of_paginates_after_lifecycle_filter(store):
+    seed_topics(store)
+    for i in range(12):  # 12 memories that were expired at day 2 but were extended on day 5
+        write(store, summary=f"Short-lived fact number {i} in the set.", expires_at="1d")
+    write(store, summary="The one fact that was valid on day two.")
+    for i in range(1, 13):
+        store.edit_memory("", i, expires_at="1y", now=NOW + timedelta(days=5))
+    out = store.search_memories("", as_of=fmt(NOW + timedelta(days=2)), limit=2, now=NOW + timedelta(days=6))
+    assert [r["id"] for r in out["results"]] == [13]
+    assert out["truncated"] is False
+
+
 def test_expand_respects_lifecycle_filters(store):
     seed_topics(store)
     write(store)

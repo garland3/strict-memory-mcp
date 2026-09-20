@@ -836,8 +836,10 @@ class Store:
             )
             params.extend(wanted)
         expr = fts_query(query) if query else ""
-        # Over-fetch when a post-filter may drop rows, so limit still fills.
-        fetch = limit * 4 + 1 if as_of else limit + 1
+        # Without as_of the SQL predicates are exact and LIMIT can run in SQL.
+        # With as_of, lifecycle is only known after the snapshot, so fetch every
+        # candidate and paginate after filtering (-1 = no SQL limit).
+        fetch = -1 if as_of else limit + 1
         if expr:
             weights = "10.0, 6.0, 0.0" if scope == "summary" else "10.0, 6.0, 1.0"
             sql = (
