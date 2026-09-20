@@ -16,8 +16,10 @@ model to read and act on.
 from __future__ import annotations
 
 import difflib
+import functools
 import re
 import sqlite3
+import threading
 from collections.abc import Iterable
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -43,6 +45,8 @@ _STOPWORDS = {
     "of", "on", "or", "that", "the", "this", "to", "was", "what", "when", "where", "which", "who",
     "with", "you", "your", "me", "my", "we", "our", "do", "does", "did", "about",
 }
+
+_ABBREVIATIONS = {"e.g", "eg", "i.e", "ie", "etc", "vs", "cf", "dr", "mr", "mrs", "ms", "st", "no", "approx", "min", "max"}
 
 _RELATIVE_RE = re.compile(r"^(\d+)\s*([hdwmy])$", re.IGNORECASE)
 
@@ -114,8 +118,12 @@ def validate_summary(summary: str) -> str:
         raise StoreError(f"summary is too long ({len(text)} chars; maximum {SUMMARY_MAX}); keep it to one sentence and put detail in body")
     if text[-1] not in ".!?":
         raise StoreError("summary must be one complete sentence ending with a period")
-    # A terminator followed by whitespace and an uppercase letter is a second sentence.
-    if re.search(r"[.!?]\s+[A-Z(\"']", text[:-1]):
+    # A terminator followed by whitespace starts a second sentence, unless the
+    # word before it is a known abbreviation or an initial ("e.g.", "v1.", "J.").
+    for m in re.finditer(r"(\S+)[.!?]\s+\S", text[:-1]):
+        word = m.group(1).lower().rstrip(".!?")
+        if word in _ABBREVIATIONS or len(word) <= 1 or re.search(r"\d$", word):
+            continue
         raise StoreError("summary must be exactly one sentence; move the rest into body")
     return text
 
@@ -152,10 +160,10 @@ def sanitize_tenant(user: str | None, multi_tenant: bool) -> str:
         return ""
     if not user or not user.strip():
         raise StoreError("multi-tenant mode is on but no _atlas_user was injected; refusing to touch a shared namespace")
-    slug = user.strip().lower().replace("@", "_").replace(".", "_")
-    if not re.match(r"^[a-z0-9_-]+$", slug):
-        raise StoreError(f"cannot derive a tenant key from user {user!r}")
-    return slug
+    # The identity is a database key, not a path, so it is kept verbatim apart
+    # from case and surrounding whitespace: no lossy character mapping that
+    # could fold two authenticated users into one tenant.
+    return user.strip().lower()
 
 
 def fts_query(query: str) -> str:
@@ -233,11 +241,23 @@ CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
 """
 
 
+def _synchronized(method):
+    """Serialize public store methods: one connection, one operation at a time."""
+
+    @functools.wraps(method)
+    def wrapper(self, *args, **kwargs):
+        with self._lock:
+            return method(self, *args, **kwargs)
+
+    return wrapper
+
+
 class Store:
-    """One SQLite file; every public method is tenant-scoped and atomic."""
+    """One SQLite file; every public method is tenant-scoped, serialized and atomic."""
 
     def __init__(self, db_path: Path | str):
         self.db_path = Path(db_path)
+        self._lock = threading.RLock()
         if str(db_path) != ":memory:":
             self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.conn = sqlite3.connect(str(db_path), isolation_level=None, check_same_thread=False)
@@ -267,13 +287,15 @@ class Store:
 
     # -- topics -------------------------------------------------------------
 
+    @_synchronized
     def list_topics(self, tenant: str, query: str | None = None, now: datetime | None = None) -> list[dict]:
         now = now or utcnow()
         rows = self.conn.execute(
             """
             SELECT t.id, t.name, t.description, t.justification, t.created_at,
                    COUNT(mt.memory_id) AS memory_count,
-                   SUM(CASE WHEN m.invalidated_at IS NULL AND (m.expires_at IS NULL OR m.expires_at > ?)
+                   SUM(CASE WHEN m.id IS NOT NULL AND m.invalidated_at IS NULL
+                                 AND (m.expires_at IS NULL OR m.expires_at > ?)
                             THEN 1 ELSE 0 END) AS active_count
             FROM topics t
             LEFT JOIN memory_topics mt ON mt.topic_id = t.id
@@ -302,6 +324,7 @@ class Store:
     def _topic_rows(self, tenant: str) -> list[sqlite3.Row]:
         return self.conn.execute("SELECT id, name, description FROM topics WHERE tenant = ?", (tenant,)).fetchall()
 
+    @_synchronized
     def similar_topics(self, tenant: str, name: str, description: str = "") -> list[dict]:
         """Existing topics whose name is close to ``name`` (ratio >= NEAR_DUPLICATE_RATIO) or share a token."""
         name_tokens = set(name.split("-"))
@@ -326,6 +349,7 @@ class Store:
         hits.sort(key=lambda h: (-h["name_similarity"], -h["description_overlap"], h["name"]))
         return hits
 
+    @_synchronized
     def create_topic(
         self, tenant: str, name: str, description: str, justification: str, now: datetime | None = None
     ) -> dict:
@@ -412,6 +436,7 @@ class Store:
             (memory_id, row["revision"], kind, note, row["summary"], row["body"], row["expires_at"], fmt(now)),
         )
 
+    @_synchronized
     def write_memory(
         self,
         tenant: str,
@@ -468,6 +493,7 @@ class Store:
                 "invalidated memories are frozen. Write a new memory instead."
             )
 
+    @_synchronized
     def edit_memory(
         self,
         tenant: str,
@@ -535,6 +561,7 @@ class Store:
             raise
         return self.read_memory(tenant, memory_id, now=now)
 
+    @_synchronized
     def append_memory(
         self,
         tenant: str,
@@ -551,11 +578,12 @@ class Store:
             raise StoreError("text to append must not be empty")
         body = validate_body(row["body"].rstrip("\n") + "\n\n" + addition)
         expiry = row["expires_at"]
-        if extend_expiry_to is not None:
+        if extend_expiry_to is not None and expiry is not None:
+            # Only ever lengthen life: a durable memory (no expiry) stays durable,
+            # 'never' lifts an expiry, and an earlier date than the current one is ignored.
             requested = parse_expiry(extend_expiry_to, now)
-            if requested is None or expiry is None or requested > expiry:
+            if requested is None or requested > expiry:
                 expiry = requested
-            # a shorter date is ignored: append only ever extends life
         self._begin()
         try:
             self.conn.execute(
@@ -570,6 +598,7 @@ class Store:
             raise
         return self.read_memory(tenant, memory_id, now=now)
 
+    @_synchronized
     def invalidate_memory(
         self,
         tenant: str,
@@ -619,11 +648,16 @@ class Store:
             (from_id, to_id, relation, fmt(now)),
         )
 
+    @_synchronized
     def link_memories(self, tenant: str, from_id: int, to_id: int, relation: str, now: datetime | None = None) -> dict:
         now = now or utcnow()
         self._begin()
         try:
             self._link(tenant, from_id, to_id, relation, now)
+            self.conn.execute(
+                "UPDATE memories SET updated_at = ?, revision = revision + 1 WHERE id = ?", (fmt(now), from_id)
+            )
+            self._record_revision(from_id, "link", f"{relation} -> {to_id}", now)
             self._commit()
         except Exception:
             self._rollback()
@@ -656,31 +690,75 @@ class Store:
 
     # -- memories: read -----------------------------------------------------
 
+    def _snapshot(self, row: sqlite3.Row, at: datetime) -> dict:
+        """The memory's summary/body/expiry as they stood at ``at``.
+
+        Rows changed after ``at`` are reconstructed from the latest revision
+        recorded at or before it, so time travel sees what was true then, not
+        what the row says now. Topic membership is not versioned.
+        """
+        at_s = fmt(at)
+        snap = {"summary": row["summary"], "body": row["body"], "expires_at": row["expires_at"], "revision": row["revision"]}
+        if row["updated_at"] > at_s:
+            rev = self.conn.execute(
+                "SELECT revision, summary, body, expires_at FROM memory_revisions"
+                " WHERE memory_id = ? AND changed_at <= ? ORDER BY revision DESC LIMIT 1",
+                (row["id"], at_s),
+            ).fetchone()
+            if rev is not None:
+                snap = dict(rev)
+        return snap
+
     @staticmethod
-    def _status(row: sqlite3.Row, now: datetime) -> str:
-        if row["invalidated_at"]:
+    def _status_at(row: sqlite3.Row, expires_at: str | None, at: datetime) -> str:
+        at_s = fmt(at)
+        if row["invalidated_at"] and row["invalidated_at"] <= at_s:
             return "superseded" if row["superseded_by"] else "invalidated"
-        if row["expires_at"] and row["expires_at"] <= fmt(now):
+        if expires_at and expires_at <= at_s:
             return "expired"
         return "active"
 
-    def read_memory(self, tenant: str, memory_id: int, include_history: bool = False, now: datetime | None = None) -> dict:
+    def _status(self, row: sqlite3.Row, at: datetime) -> str:
+        return self._status_at(row, self._snapshot(row, at)["expires_at"], at)
+
+    @staticmethod
+    def _visible(status: str, include_expired: bool, include_invalidated: bool) -> bool:
+        if status == "active":
+            return True
+        if status == "expired":
+            return include_expired
+        return include_invalidated
+
+    @_synchronized
+    def read_memory(
+        self,
+        tenant: str,
+        memory_id: int,
+        include_history: bool = False,
+        as_of: str | None = None,
+        now: datetime | None = None,
+    ) -> dict:
         now = now or utcnow()
+        at = parse_when(as_of, now) if as_of else now
         row = self._get(tenant, memory_id)
+        if row["created_at"] > fmt(at):
+            raise StoreError(f"memory {memory_id} did not exist yet at {fmt(at)} (created {row['created_at']})")
+        snap = self._snapshot(row, at)
         out = {
             "id": row["id"],
-            "status": self._status(row, now),
-            "summary": row["summary"],
+            "as_of": fmt(at),
+            "status": self._status_at(row, snap["expires_at"], at),
+            "summary": snap["summary"],
             "topics": self._topic_names(memory_id),
             "confidence": row["confidence"],
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
-            "expires_at": row["expires_at"],
-            "revision": row["revision"],
-            "body": row["body"],
+            "expires_at": snap["expires_at"],
+            "revision": snap["revision"],
+            "body": snap["body"],
             "links": self._links_of(memory_id),
         }
-        if row["invalidated_at"]:
+        if row["invalidated_at"] and row["invalidated_at"] <= fmt(at):
             out["invalidated_at"] = row["invalidated_at"]
             out["invalidation_reason"] = row["invalidation_reason"]
             out["superseded_by"] = row["superseded_by"]
@@ -695,6 +773,7 @@ class Store:
             ]
         return out
 
+    @_synchronized
     def history(self, tenant: str, memory_id: int) -> list[dict]:
         self._get(tenant, memory_id)
         return [
@@ -706,6 +785,7 @@ class Store:
             )
         ]
 
+    @_synchronized
     def search_memories(
         self,
         tenant: str,
@@ -765,7 +845,9 @@ class Store:
             rows = self.conn.execute(sql, [*params, limit + 1]).fetchall()
         truncated = len(rows) > limit
         rows = rows[:limit]
-        results = [self._brief(r, at) for r in rows]
+        # The SQL predicates use the current row; re-check against the snapshot
+        # at ``at`` so an expiry that was later extended still reads as it was.
+        results = [b for b in (self._brief(r, at) for r in rows) if self._visible(b["status"], include_expired, include_invalidated)]
         if expand and results:
             seen = {r["id"] for r in results}
             extra = []
@@ -775,7 +857,11 @@ class Store:
                         continue
                     seen.add(link["id"])
                     other = self._get(tenant, link["id"])
+                    if other["created_at"] > at_s:
+                        continue
                     brief = self._brief(other, at)
+                    if not self._visible(brief["status"], include_expired, include_invalidated):
+                        continue
                     brief["via"] = {"id": r["id"], "relation": link["relation"], "direction": link["direction"]}
                     extra.append(brief)
             results.extend(extra)
@@ -788,30 +874,34 @@ class Store:
 
     def _brief(self, row: sqlite3.Row, at: datetime) -> dict:
         links = self._links_of(row["id"])
+        snap = self._snapshot(row, at)
+        status = self._status_at(row, snap["expires_at"], at)
         return {
             "id": row["id"],
-            "status": self._status(row, at),
-            "summary": row["summary"],
+            "status": status,
+            "summary": snap["summary"],
             "topics": self._topic_names(row["id"]),
             "confidence": row["confidence"],
             "created_at": row["created_at"],
-            "expires_at": row["expires_at"],
-            "superseded_by": row["superseded_by"],
+            "expires_at": snap["expires_at"],
+            "superseded_by": row["superseded_by"] if status == "superseded" else None,
             "link_count": len(links),
         }
 
+    @_synchronized
     def expiring(self, tenant: str, within: str = "7d", now: datetime | None = None) -> list[dict]:
         now = now or utcnow()
         horizon = fmt(parse_when(within, now))
         rows = self.conn.execute(
             "SELECT * FROM memories WHERE tenant = ? AND invalidated_at IS NULL AND expires_at IS NOT NULL"
-            " AND expires_at <= ? ORDER BY expires_at",
-            (tenant, horizon),
+            " AND expires_at > ? AND expires_at <= ? ORDER BY expires_at",
+            (tenant, fmt(now), horizon),
         ).fetchall()
         return [self._brief(r, now) for r in rows]
 
     # -- graph --------------------------------------------------------------
 
+    @_synchronized
     def graph(
         self,
         tenant: str,
@@ -891,7 +981,7 @@ class Store:
                 for other in self._topic_names(r["id"]):
                     if other != slug:
                         edges.append({"from": key, "to": add_topic_node(other), "relation": "in"})
-            self._append_links(tenant, ids, nodes, edges, add_memory_node, now)
+            self._append_links(tenant, ids, nodes, edges, add_memory_node, now, include_inactive=include_inactive)
         else:
             start = self._get(tenant, memory_id)
             frontier = {start["id"]}
@@ -901,10 +991,14 @@ class Store:
                 nxt = set()
                 for mid in frontier:
                     for link in self._links_of(mid):
-                        if link["id"] not in seen:
-                            seen.add(link["id"])
-                            nxt.add(link["id"])
-                            add_memory_node(self._get(tenant, link["id"]))
+                        if link["id"] in seen:
+                            continue
+                        other = self._get(tenant, link["id"])
+                        if not include_inactive and self._status(other, now) != "active":
+                            continue
+                        seen.add(link["id"])
+                        nxt.add(link["id"])
+                        add_memory_node(other)
                 frontier = nxt
                 if not frontier:
                     break
@@ -915,9 +1009,22 @@ class Store:
         return {"nodes": list(nodes.values()), "edges": edges, "mermaid": _mermaid(nodes, edges)}
 
     def _append_links(
-        self, tenant: str, ids: set[int], nodes: dict, edges: list, add_memory_node, now: datetime, within: bool = False
+        self,
+        tenant: str,
+        ids: set[int],
+        nodes: dict,
+        edges: list,
+        add_memory_node,
+        now: datetime,
+        within: bool = False,
+        include_inactive: bool = True,
     ) -> None:
-        """Add typed-link edges touching ``ids``; ``within`` keeps only edges whose both ends are in ``ids``."""
+        """Add typed-link edges touching ``ids``.
+
+        ``within`` keeps only edges whose both ends are in ``ids``; otherwise an
+        endpoint outside ``ids`` is pulled in, but only if it is active at ``now``
+        unless ``include_inactive``.
+        """
         if not ids:
             return
         placeholders = ",".join("?" for _ in ids)
@@ -928,9 +1035,16 @@ class Store:
         for r in rows:
             if within and not (r["from_id"] in ids and r["to_id"] in ids):
                 continue
+            skip = False
             for mid in (r["from_id"], r["to_id"]):
                 if f"m{mid}" not in nodes:
-                    add_memory_node(self._get(tenant, mid))
+                    other = self._get(tenant, mid)
+                    if not include_inactive and self._status(other, now) != "active":
+                        skip = True
+                        break
+                    add_memory_node(other)
+            if skip:
+                continue
             edges.append({"from": f"m{r['from_id']}", "to": f"m{r['to_id']}", "relation": r["relation"]})
 
 

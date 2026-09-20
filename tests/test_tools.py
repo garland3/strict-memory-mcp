@@ -38,7 +38,9 @@ def test_end_to_end_flow():
     m2 = json.loads(server.write_memory("Alpha no longer depends on beta.", "changed", ["alpha-topic", "beta-topic", "gamma-topic"], links=["contradicts:1"]))
     server.invalidate_memory(1, "superseded after the refactor", superseded_by=m2["id"])
     assert [r["id"] for r in json.loads(server.search_memories())["results"]] == [2]
-    graph = json.loads(server.memory_graph(memory_id=2))
+    default = json.loads(server.memory_graph(memory_id=2))
+    assert {n["id"] for n in default["nodes"] if n["kind"] == "memory"} == {"m2"}  # invalidated neighbour hidden
+    graph = json.loads(server.memory_graph(memory_id=2, include_inactive=True))
     assert {e["relation"] for e in graph["edges"] if e["from"] == "m2" and e["to"] == "m1"} == {"contradicts", "supersedes"}
     assert json.loads(server.expiring_memories("60d")) == []  # m1 is invalidated, m2 has no expiry
 
@@ -90,3 +92,16 @@ def test_instructions_prime_topics():
     seed()
     server.register_tools()
     assert "alpha-topic: The first Greek letter and where it is used." in server.mcp.instructions
+
+
+def test_import_does_not_create_a_database(tmp_path, monkeypatch):
+    import importlib
+    import subprocess
+    import sys
+
+    cwd = tmp_path / "import-cwd"
+    cwd.mkdir()
+    monkeypatch.chdir(cwd)
+    subprocess.run([sys.executable, "-c", "import strict_memory_mcp.server"], check=True, cwd=cwd)
+    assert not list(cwd.glob("*.db")), "importing the server must not create strict-memory.db in cwd"
+    importlib.import_module("strict_memory_mcp.server")

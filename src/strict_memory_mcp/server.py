@@ -12,7 +12,7 @@ from fastmcp.exceptions import ToolError
 from pydantic import Field
 
 from . import store as storemod
-from .config import ServerConfig, get_config
+from .config import ServerConfig, get_config, is_configured
 from .store import Store, StoreError
 
 _INSTRUCTIONS = (
@@ -170,13 +170,15 @@ def write_memory(
 @_guard
 def read_memory(
     memory_id: Annotated[int, Field(description="Memory id from search_memories or write_memory")],
-    include_history: Annotated[bool, Field(description="Also return the revision log")] = False,
+    include_history: Annotated[bool, Field(description="Also return the revision log (summary and expiry per revision)")] = False,
+    as_of: Annotated[str | None, Field(description="Read the memory as it stood at this ISO-8601 time; default now")] = None,
     _atlas_user: _AtlasUser = None,
 ) -> str:
     """Read one memory in full: summary, topics, body, timestamps, status, links, and optionally its history.
-    Expired and invalidated memories stay readable by id.
+    Expired and invalidated memories stay readable by id. With as_of, summary/body/expiry/status are
+    reconstructed from the revision log as of that moment.
     """
-    return _dump(get_store().read_memory(_tenant(_atlas_user), memory_id, include_history=include_history))
+    return _dump(get_store().read_memory(_tenant(_atlas_user), memory_id, include_history=include_history, as_of=as_of))
 
 
 @_guard
@@ -198,6 +200,8 @@ def search_memories(
     moment (default now), so stale and retired facts stay out of the way unless asked for.
 
     Returns {as_of, query, results: [{id, status, summary, topics, created_at, expires_at, link_count, ...}], truncated}.
+    truncated refers to the primary hits; expanded neighbours are extra. Ranking always uses the current
+    text, but each hit's summary, expiry and status are reconstructed as of the requested moment.
     Read a hit with read_memory. Tip: 1-3 distinctive words beat a full sentence.
     """
     return _dump(
@@ -363,10 +367,12 @@ def register_tools(cfg: ServerConfig | None = None) -> None:
         mcp.instructions = _INSTRUCTIONS + "\n\n" + _MT_NOTE
         adapt = lambda fn: fn  # noqa: E731
     else:
-        try:
-            catalog = storemod.prime_catalog(get_store(), "")
-        except Exception:
-            catalog = ""
+        catalog = ""
+        if is_configured():  # never create a database file merely by importing this module
+            try:
+                catalog = storemod.prime_catalog(get_store(), "")
+            except Exception:
+                catalog = ""
         mcp.instructions = _INSTRUCTIONS + "\n\n" + (f"Known topics:\n{catalog}" if catalog else "No topics yet.")
         adapt = _without_tenant_param
     for name, fn in _READ_TOOLS.items():

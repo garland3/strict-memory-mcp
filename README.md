@@ -35,7 +35,7 @@ All policy constants live at the top of `store.py`.
 | `list_topics(query?)` | the strict topic list with memory and active counts |
 | `create_topic(name, description, justification)` | add a topic; rejects near-duplicates unless justified |
 | `write_memory(summary, body, topics, expires_at?, confidence?, links?)` | create; `links` are `relation:id` strings |
-| `read_memory(memory_id, include_history?)` | full memory with status, links, optional revision log |
+| `read_memory(memory_id, include_history?, as_of?)` | full memory with status, links, optional revision log; `as_of` rewinds it |
 | `search_memories(query?, topics?, as_of?, include_expired?, include_invalidated?, scope?, expand?, limit?)` | see below |
 | `edit_memory(memory_id, old?, new?, replace_all?, summary?, expires_at?, add_topics?, remove_topics?, note?)` | exact-string body edit and/or metadata change |
 | `append_memory(memory_id, text, extend_expiry_to?)` | add to the body; can only lengthen life |
@@ -55,7 +55,10 @@ of matching nothing; `"quoted phrases"` are kept intact.
 
 It is time-aware. Every call has an `as_of` (default now) and returns only
 memories that were **valid at that moment**: created before it, not yet expired,
-not yet invalidated. `include_expired` / `include_invalidated` open the archive.
+not yet invalidated. Each hit's summary, expiry and status are reconstructed
+from the revision log as of that moment (so does `read_memory(as_of=...)`);
+ranking itself uses the current text, and topic membership is not versioned.
+`include_expired` / `include_invalidated` open the archive.
 Each hit reports a `status` (`active`, `expired`, `invalidated`, `superseded`),
 its `superseded_by`, and its `link_count`. `expand=true` adds one hop of linked
 memories for the top hits, each marked `via`, so a result set reads like a
@@ -75,9 +78,11 @@ string the client can render:
 ### Durability
 
 SQLite in WAL mode with `synchronous=FULL`. Every write is one `BEGIN IMMEDIATE`
-transaction that rolls back whole on any failure. `memory_revisions` keeps the
-summary, body and expiry at every revision. Nothing is unlinked: invalidated
-memories are frozen (edit/append refuse) and remain readable by id.
+transaction that rolls back whole on any failure, and the store serializes all
+operations on its single connection with a lock. `memory_revisions` keeps the
+summary, body and expiry at every revision (create, edit, append, link,
+invalidate). Nothing is unlinked: invalidated memories are frozen (edit/append
+refuse) and remain readable by id.
 
 ## Running
 
@@ -103,8 +108,10 @@ Flags and their environment equivalents: `--db` / `STRICT_MEMORY_DB`,
 
 `--multi-tenant` adds a trailing `_atlas_user` parameter to every tool. The
 ATLAS backend fills it from the authenticated session and strips anything the
-model supplies. Topics **and** memories are namespaced per user; a call that
-arrives without the injection is refused rather than mapped to a shared tenant.
+model supplies. Topics **and** memories are namespaced per user; the tenant key
+is the identity itself (lower-cased, trimmed, no lossy character mapping), and
+a call that arrives without the injection is refused rather than mapped to a
+shared tenant.
 Without the flag the parameter does not exist in any schema and the server is
 single-tenant.
 

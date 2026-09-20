@@ -23,6 +23,10 @@ def set_config(cfg: ServerConfig) -> None:
     _config = cfg
 
 
+def is_configured() -> bool:
+    return _config is not None
+
+
 def get_config() -> ServerConfig:
     if _config is None:
         # Import-time default so the module can be inspected without a CLI run.

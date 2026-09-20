@@ -43,6 +43,10 @@ def test_summary_must_be_one_sentence():
 
 def test_summary_allows_abbreviations_and_numbers():
     assert validate_summary("ATLAS runs v2.3 on port 8090 since 2026.")
+    assert validate_summary("Use loopback ports, e.g. 8104, for new servers.")
+    assert validate_summary("J. Smith owns the deploy on this host.")
+    with pytest.raises(StoreError, match="exactly one sentence"):
+        validate_summary("A sufficiently long fact here. another sentence follows.")
 
 
 def test_parse_expiry_relative_and_absolute():
@@ -94,6 +98,12 @@ def test_create_topic_rejects_near_duplicate_unless_named(store):
     )
     assert out["name"] == "network-port-map"
     assert "network-ports" in out["compared_against"]
+
+
+def test_empty_topics_count_zero(store):
+    seed_topics(store)
+    assert {t["memory_count"] for t in store.list_topics("")} == {0}
+    assert {t["active_count"] for t in store.list_topics("")} == {0}
 
 
 def test_list_topics_counts(store):
@@ -171,6 +181,13 @@ def test_edit_summary_expiry_topics(store):
     assert hist[-1]["note"] == "clarified"
 
 
+def test_append_keeps_durable_memories_durable(store):
+    seed_topics(store)
+    write(store)
+    m = store.append_memory("", 1, "more", extend_expiry_to="2d", now=NOW)
+    assert m["expires_at"] is None
+
+
 def test_append_only_extends_expiry(store):
     seed_topics(store)
     write(store, expires_at="10d")
@@ -243,8 +260,48 @@ def test_search_is_time_aware(store):
     out = store.search_memories("", as_of=fmt(NOW + timedelta(days=4)), now=NOW + timedelta(days=11))
     assert ids(out) == [2, 1]
     assert out["results"][1]["status"] == "active"
-    assert store.search_memories("", now=NOW + timedelta(days=6))["results"] == [] or True
     assert store.search_memories("", include_expired=True, now=NOW + timedelta(days=6))["results"][1]["status"] == "expired"
+
+
+def test_status_respects_as_of_for_later_invalidation(store):
+    seed_topics(store)
+    write(store)
+    store.invalidate_memory("", 1, "wrong after the migration", now=NOW + timedelta(days=10))
+    before = store.read_memory("", 1, as_of=fmt(NOW + timedelta(days=4)), now=NOW + timedelta(days=11))
+    assert before["status"] == "active" and "invalidated_at" not in before
+    after = store.read_memory("", 1, now=NOW + timedelta(days=11))
+    assert after["status"] == "invalidated"
+    with pytest.raises(StoreError, match="did not exist yet"):
+        store.read_memory("", 1, as_of=fmt(NOW - timedelta(days=1)))
+
+
+def test_time_travel_reconstructs_revisions(store):
+    seed_topics(store)
+    write(store, summary="Alpha was the name of the service.", body="v1", expires_at="30d")
+    store.edit_memory("", 1, summary="Beta is the name of the service.", old="v1", new="v2", expires_at="1d", now=NOW + timedelta(days=5))
+    hist = store.read_memory("", 1, as_of=fmt(NOW + timedelta(days=2)), now=NOW + timedelta(days=6))
+    assert hist["summary"] == "Alpha was the name of the service."
+    assert hist["body"] == "v1"
+    assert hist["expires_at"] == fmt(NOW + timedelta(days=30))
+    assert hist["revision"] == 1 and hist["status"] == "active"
+    # search briefs use the same snapshot; at day 2 the memory was active with the old summary
+    out = store.search_memories("", as_of=fmt(NOW + timedelta(days=2)), now=NOW + timedelta(days=6))
+    assert [r["summary"] for r in out["results"]] == ["Alpha was the name of the service."]
+    # and now it is expired (1d after day 5 = day 6)
+    assert store.search_memories("", now=NOW + timedelta(days=6, hours=1))["results"] == []
+
+
+def test_expand_respects_lifecycle_filters(store):
+    seed_topics(store)
+    write(store)
+    write(store, summary="An expired neighbour should stay hidden.", expires_at="1d")
+    write(store, summary="A future neighbour should stay hidden too.", now=NOW + timedelta(days=5))
+    store.link_memories("", 1, 2, "related", now=NOW)
+    store.link_memories("", 1, 3, "related", now=NOW + timedelta(days=5))
+    out = store.search_memories("", as_of=fmt(NOW + timedelta(days=2)), expand=True, now=NOW + timedelta(days=6))
+    assert [r["id"] for r in out["results"]] == [1]
+    out = store.search_memories("", as_of=fmt(NOW + timedelta(days=2)), expand=True, include_expired=True, now=NOW + timedelta(days=6))
+    assert [r["id"] for r in out["results"]] == [1, 2]  # m2 expired at day 2 now shown; m3 not yet created at day 2
 
 
 def test_search_filters_topics_and_expands_links(store):
@@ -274,6 +331,8 @@ def test_expiring(store):
     write(store, summary="Durable fact with no expiry at all here.")
     assert [m["id"] for m in store.expiring("", "7d", now=NOW)] == [1]
     assert [m["id"] for m in store.expiring("", "2m", now=NOW)] == [1, 2]
+    # already-expired memories are not "expiring"
+    assert [m["id"] for m in store.expiring("", "2m", now=NOW + timedelta(days=3))] == [2]
 
 
 # --- graph -----------------------------------------------------------------
@@ -314,6 +373,31 @@ def test_topic_neighbourhood_and_memory_bfs(store):
         store.graph("", topic="nope")
 
 
+def test_graph_links_respect_include_inactive(store):
+    seed_topics(store)
+    write(store)
+    write(store, summary="An expired neighbour should stay hidden.", expires_at="1d")
+    store.link_memories("", 1, 2, "related", now=NOW)
+    later = NOW + timedelta(days=2)
+    g = store.graph("", topic="network-ports", now=later)
+    assert {n["id"] for n in g["nodes"] if n["kind"] == "memory"} == {"m1"}
+    assert not [e for e in g["edges"] if e["relation"] == "related"]
+    g = store.graph("", memory_id=1, depth=1, now=later)
+    assert {n["id"] for n in g["nodes"] if n["kind"] == "memory"} == {"m1"}
+    g = store.graph("", memory_id=1, depth=1, include_inactive=True, now=later)
+    assert {n["id"] for n in g["nodes"] if n["kind"] == "memory"} == {"m1", "m2"}
+
+
+def test_link_records_revision(store):
+    seed_topics(store)
+    write(store)
+    write(store, summary="Second memory to link against here.")
+    store.link_memories("", 2, 1, "supports", now=NOW)
+    hist = store.history("", 2)
+    assert hist[-1]["change_kind"] == "link" and hist[-1]["note"] == "supports -> 1"
+    assert store.read_memory("", 2)["revision"] == 2
+
+
 def test_graph_hides_inactive_by_default(store):
     seed_topics(store)
     write(store, expires_at="1d")
@@ -344,6 +428,38 @@ def test_failed_write_rolls_back(store):
     with pytest.raises(StoreError):
         write(store, links=[(99, "related")])  # target does not exist -> whole insert rolls back
     assert store.search_memories("", include_expired=True, include_invalidated=True)["results"] == []
+
+
+def test_tenant_key_is_not_lossy():
+    from strict_memory_mcp.store import sanitize_tenant
+
+    assert sanitize_tenant(" A.B@Example.com ", True) == "a.b@example.com"
+    assert sanitize_tenant("a_b@example.com", True) != sanitize_tenant("a.b@example.com", True)
+    assert sanitize_tenant("anything", False) == ""
+
+
+def test_store_is_thread_safe(tmp_path):
+    import threading
+
+    s = Store(tmp_path / "t.db")
+    seed_topics(s)
+    errors = []
+
+    def worker(i):
+        try:
+            for j in range(10):
+                s.write_memory("", f"Thread {i} wrote memory number {j} safely.", "b", ("atlas-deployment", "network-ports", "kubernetes-cluster"))
+        except Exception as exc:  # pragma: no cover - failure path
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert not errors
+    assert len(s.search_memories("", limit=200)["results"]) == 40
+    s.close()
 
 
 def test_tenants_are_isolated(store):
