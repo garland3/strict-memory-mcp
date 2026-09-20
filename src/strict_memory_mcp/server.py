@@ -13,6 +13,7 @@ from pydantic import Field
 
 from . import store as storemod
 from .config import ServerConfig, get_config, is_configured
+from .seed import ensure_seeded
 from .store import Store, StoreError
 
 _INSTRUCTIONS = (
@@ -63,9 +64,17 @@ def reset_store() -> None:
 
 def _tenant(atlas_user: str | None) -> str:
     try:
-        return storemod.sanitize_tenant(atlas_user, get_config().multi_tenant)
+        tenant = storemod.sanitize_tenant(atlas_user, get_config().multi_tenant)
     except StoreError as exc:
         raise ToolError(str(exc)) from exc
+    # Cold start: a fresh tenant has no topics, which would make the first
+    # write_memory fail; seed the starter catalog once. A seeding problem must
+    # never break the tool call, so it is swallowed here.
+    try:
+        ensure_seeded(get_store(), tenant)
+    except StoreError:
+        pass
+    return tenant
 
 
 def _dump(obj) -> str:

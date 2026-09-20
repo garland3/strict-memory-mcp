@@ -6,6 +6,7 @@ from fastmcp.exceptions import ToolError
 
 from strict_memory_mcp import server
 from strict_memory_mcp.config import ServerConfig, set_config
+from strict_memory_mcp.seed import SEED_TOPICS
 
 
 @pytest.fixture(autouse=True)
@@ -47,10 +48,15 @@ def test_missing_user_is_refused():
 def test_tenants_do_not_see_each_other():
     seed("a@example.com")
     m = json.loads(server.write_memory("A private fact for tenant a only.", "b", ["alpha-topic", "beta-topic", "gamma-topic"], _atlas_user="a@example.com"))
-    assert json.loads(server.list_topics(_atlas_user="b@example.com")) == []
+    # A fresh tenant is auto-seeded with the starter catalog on first use — but
+    # none of tenant a's custom topics or memories leak across the namespace.
+    topics_b = json.loads(server.list_topics(_atlas_user="b@example.com"))
+    assert {t["name"] for t in topics_b} == {name for name, _, _ in SEED_TOPICS}
     with pytest.raises(ToolError, match="does not exist"):
         server.read_memory(m["id"], _atlas_user="b@example.com")
     assert json.loads(server.search_memories("private", _atlas_user="b@example.com"))["results"] == []
     # same-named topics can exist independently per tenant
     seed("b@example.com")
-    assert len(json.loads(server.list_topics(_atlas_user="b@example.com"))) == 3
+    names_b = json.loads(server.list_topics(_atlas_user="b@example.com"))
+    assert len(names_b) == len(SEED_TOPICS) + 3
+    assert {"alpha-topic", "beta-topic", "gamma-topic"} <= {t["name"] for t in names_b}

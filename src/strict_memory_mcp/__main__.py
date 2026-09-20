@@ -6,7 +6,7 @@ import sys
 from pathlib import Path
 
 from .config import ServerConfig, set_config
-from .server import mcp, register_tools
+from .server import get_store, mcp, register_tools
 
 
 def _env_bool(name: str, default: bool = False) -> bool:
@@ -33,6 +33,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--host", default=os.environ.get("STRICT_MEMORY_HOST", "127.0.0.1"))
     parser.add_argument("--port", type=int, default=int(os.environ.get("STRICT_MEMORY_PORT", "8104")))
     parser.add_argument("--list-tools", action="store_true", help="Print the registered tool names and exit")
+    parser.add_argument("--tenant", default="", help="Tenant key for --seed / --import-basic-memory (e.g. the ATLAS identity)")
+    parser.add_argument("--seed", action="store_true",
+                        help="Seed the starter topic catalog for --tenant, print counts as JSON and exit")
+    parser.add_argument("--import-basic-memory", type=Path, default=None, metavar="DIR",
+                        help="Import basic-memory notes from DIR for --tenant, print counts as JSON and exit")
     return parser
 
 
@@ -63,6 +68,21 @@ def main(argv: list[str] | None = None) -> None:
                 return sorted(t.name for t in await client.list_tools())
 
         print("\n".join(asyncio.run(_names())))
+        return
+    tenant = args.tenant.strip().lower()
+    if args.seed:
+        import json
+
+        from .seed import ensure_seeded
+
+        print(json.dumps({"topics_created": ensure_seeded(get_store(), tenant)}))
+        return
+    if args.import_basic_memory is not None:
+        import json
+
+        from .importer import import_basic_memory
+
+        print(json.dumps(import_basic_memory(get_store(), tenant, args.import_basic_memory)))
         return
     if transport == "http":
         mcp.run(transport="http", host=cfg.host, port=cfg.port)
