@@ -396,6 +396,35 @@ def test_graph_links_respect_include_inactive(store):
     assert {n["id"] for n in g["nodes"] if n["kind"] == "memory"} == {"m1", "m2"}
 
 
+def test_link_is_idempotent(store):
+    seed_topics(store)
+    write(store)
+    write(store, summary="Second memory to link against here.")
+    assert store.link_memories("", 2, 1, "supports", now=NOW)["created"] is True
+    assert store.link_memories("", 2, 1, "supports", now=NOW + timedelta(days=1))["created"] is False
+    assert store.read_memory("", 2)["revision"] == 2
+    assert [h["change_kind"] for h in store.history("", 2)] == ["create", "link"]
+
+
+def test_links_respect_as_of(store):
+    seed_topics(store)
+    write(store)
+    write(store, summary="Second memory to link against here.")
+    store.link_memories("", 2, 1, "supports", now=NOW + timedelta(days=5))
+    early = store.read_memory("", 1, as_of=fmt(NOW + timedelta(days=1)), now=NOW + timedelta(days=6))
+    assert early["links"] == []
+    assert store.read_memory("", 1, now=NOW + timedelta(days=6))["links"][0]["id"] == 2
+    out = store.search_memories("", as_of=fmt(NOW + timedelta(days=1)), expand=True, now=NOW + timedelta(days=6))
+    assert all("via" not in r for r in out["results"])
+    assert {r["link_count"] for r in out["results"]} == {0}
+
+
+def test_near_duplicate_must_be_named_as_whole_slug(store):
+    seed_topics(store)
+    with pytest.raises(StoreError, match="looks close"):
+        store.create_topic("", "network-port-map", "Which port belongs to which service.", "Unlike network-ports-legacy this is the live map.", NOW)
+
+
 def test_link_records_revision(store):
     seed_topics(store)
     write(store)

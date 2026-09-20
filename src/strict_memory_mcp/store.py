@@ -369,7 +369,8 @@ class Store:
         if existing:
             raise StoreError(f"topic '{slug}' already exists; use it instead of creating a duplicate")
         near = self.similar_topics(tenant, slug, desc)
-        unaddressed = [h["name"] for h in near if h["name"] not in just.lower()]
+        # A near-duplicate counts as named only as a whole slug, not as part of a longer word.
+        unaddressed = [h["name"] for h in near if not re.search(r"(?<![a-z0-9-])" + re.escape(h["name"]) + r"(?![a-z0-9-])", just.lower())]
         if unaddressed:
             listing = "; ".join(f"'{h['name']}' ({h['description']})" for h in near if h["name"] in unaddressed)
             raise StoreError(
@@ -636,44 +637,49 @@ class Store:
 
     # -- links --------------------------------------------------------------
 
-    def _link(self, tenant: str, from_id: int, to_id: int, relation: str, now: datetime) -> None:
+    def _link(self, tenant: str, from_id: int, to_id: int, relation: str, now: datetime) -> bool:
+        """Insert the edge; returns False when it already existed."""
         if relation not in RELATIONS:
             raise StoreError(f"relation {relation!r} is not one of {', '.join(RELATIONS)}")
         if from_id == to_id:
             raise StoreError("a memory cannot link to itself")
         self._get(tenant, from_id)
         self._get(tenant, to_id)
-        self.conn.execute(
+        cur = self.conn.execute(
             "INSERT OR IGNORE INTO memory_links (from_id, to_id, relation, created_at) VALUES (?, ?, ?, ?)",
             (from_id, to_id, relation, fmt(now)),
         )
+        return cur.rowcount == 1
 
     @_synchronized
     def link_memories(self, tenant: str, from_id: int, to_id: int, relation: str, now: datetime | None = None) -> dict:
         now = now or utcnow()
         self._begin()
         try:
-            self._link(tenant, from_id, to_id, relation, now)
-            self.conn.execute(
-                "UPDATE memories SET updated_at = ?, revision = revision + 1 WHERE id = ?", (fmt(now), from_id)
-            )
-            self._record_revision(from_id, "link", f"{relation} -> {to_id}", now)
+            created = self._link(tenant, from_id, to_id, relation, now)
+            if created:  # idempotent: a repeat call leaves revision and audit log untouched
+                self.conn.execute(
+                    "UPDATE memories SET updated_at = ?, revision = revision + 1 WHERE id = ?", (fmt(now), from_id)
+                )
+                self._record_revision(from_id, "link", f"{relation} -> {to_id}", now)
             self._commit()
         except Exception:
             self._rollback()
             raise
-        return {"from": from_id, "relation": relation, "to": to_id}
+        return {"from": from_id, "relation": relation, "to": to_id, "created": created}
 
-    def _links_of(self, memory_id: int) -> list[dict]:
+    def _links_of(self, memory_id: int, at: datetime | None = None) -> list[dict]:
+        """Typed links touching a memory; with ``at``, only links that existed then."""
+        at_s = fmt(at) if at else "9999-12-31T23:59:59Z"
         rows = self.conn.execute(
             """
             SELECT l.from_id, l.to_id, l.relation, m.summary AS other_summary, m.invalidated_at, m.expires_at
             FROM memory_links l
             JOIN memories m ON m.id = CASE WHEN l.from_id = ? THEN l.to_id ELSE l.from_id END
-            WHERE l.from_id = ? OR l.to_id = ?
+            WHERE (l.from_id = ? OR l.to_id = ?) AND l.created_at <= ?
             ORDER BY l.created_at
             """,
-            (memory_id, memory_id, memory_id),
+            (memory_id, memory_id, memory_id, at_s),
         ).fetchall()
         out = []
         for r in rows:
@@ -756,7 +762,7 @@ class Store:
             "expires_at": snap["expires_at"],
             "revision": snap["revision"],
             "body": snap["body"],
-            "links": self._links_of(memory_id),
+            "links": self._links_of(memory_id, at),
         }
         if row["invalidated_at"] and row["invalidated_at"] <= fmt(at):
             out["invalidated_at"] = row["invalidated_at"]
@@ -856,7 +862,7 @@ class Store:
             seen = {r["id"] for r in results}
             extra = []
             for r in results[: min(5, len(results))]:
-                for link in self._links_of(r["id"]):
+                for link in self._links_of(r["id"], at):
                     if link["id"] in seen:
                         continue
                     seen.add(link["id"])
@@ -877,7 +883,7 @@ class Store:
         }
 
     def _brief(self, row: sqlite3.Row, at: datetime) -> dict:
-        links = self._links_of(row["id"])
+        links = self._links_of(row["id"], at)
         snap = self._snapshot(row, at)
         status = self._status_at(row, snap["expires_at"], at)
         return {
