@@ -184,7 +184,17 @@ def fts_query(query: str) -> str:
 # ---------------------------------------------------------------------------
 # Schema
 
-_SCHEMA = """
+# The membership table is versioned: a row is open from added_at until
+# removed_at (NULL = still a member), and re-adding a topic appends a new row.
+_MEMORY_TOPICS_COLUMNS = """(
+    memory_id INTEGER NOT NULL REFERENCES memories(id),
+    topic_id  INTEGER NOT NULL REFERENCES topics(id),
+    added_at  TEXT NOT NULL,
+    removed_at TEXT,
+    PRIMARY KEY (memory_id, topic_id, added_at)
+)"""
+
+_SCHEMA = f"""
 CREATE TABLE IF NOT EXISTS topics (
     id            INTEGER PRIMARY KEY,
     tenant        TEXT NOT NULL DEFAULT '',
@@ -209,11 +219,7 @@ CREATE TABLE IF NOT EXISTS memories (
     revision            INTEGER NOT NULL DEFAULT 1
 );
 CREATE INDEX IF NOT EXISTS memories_tenant_created ON memories (tenant, created_at);
-CREATE TABLE IF NOT EXISTS memory_topics (
-    memory_id INTEGER NOT NULL REFERENCES memories(id),
-    topic_id  INTEGER NOT NULL REFERENCES topics(id),
-    PRIMARY KEY (memory_id, topic_id)
-);
+CREATE TABLE IF NOT EXISTS memory_topics {_MEMORY_TOPICS_COLUMNS};
 CREATE INDEX IF NOT EXISTS memory_topics_topic ON memory_topics (topic_id);
 CREATE TABLE IF NOT EXISTS memory_links (
     from_id    INTEGER NOT NULL REFERENCES memories(id),
@@ -232,6 +238,7 @@ CREATE TABLE IF NOT EXISTS memory_revisions (
     summary     TEXT NOT NULL,
     body        TEXT NOT NULL,
     expires_at  TEXT,
+    topics      TEXT,
     changed_at  TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS memory_revisions_memory ON memory_revisions (memory_id, revision);
@@ -267,9 +274,34 @@ class Store:
             self.conn.execute("PRAGMA journal_mode = WAL")
         self.conn.execute("PRAGMA synchronous = FULL")
         self.conn.executescript(_SCHEMA)
+        self._migrate()
 
     def close(self) -> None:
         self.conn.close()
+
+    def _migrate(self) -> None:
+        """Idempotent upgrades for databases created before membership was versioned."""
+        cols = {r["name"] for r in self.conn.execute("PRAGMA table_info(memory_topics)")}
+        if "added_at" not in cols:
+            self._begin()
+            try:
+                self.conn.execute(f"CREATE TABLE memory_topics_new {_MEMORY_TOPICS_COLUMNS}")
+                self.conn.execute(
+                    "INSERT INTO memory_topics_new (memory_id, topic_id, added_at, removed_at)"
+                    " SELECT mt.memory_id, mt.topic_id, m.created_at, NULL"
+                    " FROM memory_topics mt JOIN memories m ON m.id = mt.memory_id"
+                )
+                self.conn.execute("DROP TABLE memory_topics")
+                self.conn.execute("ALTER TABLE memory_topics_new RENAME TO memory_topics")
+                self.conn.execute("CREATE INDEX IF NOT EXISTS memory_topics_topic ON memory_topics (topic_id)")
+                self._commit()
+            except Exception:
+                self._rollback()
+                raise
+        try:
+            self.conn.execute("ALTER TABLE memory_revisions ADD COLUMN topics TEXT")
+        except sqlite3.OperationalError:
+            pass  # the column is already there
 
     # -- transactions -------------------------------------------------------
 
@@ -298,7 +330,7 @@ class Store:
                                  AND (m.expires_at IS NULL OR m.expires_at > ?)
                             THEN 1 ELSE 0 END) AS active_count
             FROM topics t
-            LEFT JOIN memory_topics mt ON mt.topic_id = t.id
+            LEFT JOIN memory_topics mt ON mt.topic_id = t.id AND mt.removed_at IS NULL
             LEFT JOIN memories m ON m.id = mt.memory_id
             WHERE t.tenant = ?
             GROUP BY t.id ORDER BY t.name
@@ -420,21 +452,26 @@ class Store:
             (memory_id, row["summary"], topics.replace("-", " ") + " " + topics, row["body"]),
         )
 
-    def _topic_names(self, memory_id: int) -> list[str]:
+    def _topic_names(self, memory_id: int, at: datetime | None = None) -> list[str]:
+        """Topic names on the memory now, or — with ``at`` — those it carried then."""
+        live = "mt.removed_at IS NULL" if at is None else "mt.added_at <= ? AND (mt.removed_at IS NULL OR mt.removed_at > ?)"
+        params = (memory_id,) if at is None else (memory_id, fmt(at), fmt(at))
         return [
             r["name"]
             for r in self.conn.execute(
-                "SELECT t.name FROM memory_topics mt JOIN topics t ON t.id = mt.topic_id WHERE mt.memory_id = ? ORDER BY t.name",
-                (memory_id,),
+                f"SELECT t.name FROM memory_topics mt JOIN topics t ON t.id = mt.topic_id"
+                f" WHERE mt.memory_id = ? AND {live} ORDER BY t.name",
+                params,
             )
         ]
 
     def _record_revision(self, memory_id: int, kind: str, note: str | None, now: datetime) -> None:
         row = self.conn.execute("SELECT revision, summary, body, expires_at FROM memories WHERE id = ?", (memory_id,)).fetchone()
+        topics = ",".join(self._topic_names(memory_id))
         self.conn.execute(
-            "INSERT INTO memory_revisions (memory_id, revision, change_kind, note, summary, body, expires_at, changed_at)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            (memory_id, row["revision"], kind, note, row["summary"], row["body"], row["expires_at"], fmt(now)),
+            "INSERT INTO memory_revisions (memory_id, revision, change_kind, note, summary, body, expires_at, topics, changed_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (memory_id, row["revision"], kind, note, row["summary"], row["body"], row["expires_at"], topics, fmt(now)),
         )
 
     @_synchronized
@@ -469,7 +506,8 @@ class Store:
             )
             mid = int(cur.lastrowid)
             self.conn.executemany(
-                "INSERT INTO memory_topics (memory_id, topic_id) VALUES (?, ?)", [(mid, r["id"]) for r in topic_rows]
+                "INSERT INTO memory_topics (memory_id, topic_id, added_at) VALUES (?, ?, ?)",
+                [(mid, r["id"], fmt(now)) for r in topic_rows],
             )
             for target, rel in link_list:
                 self._link(tenant, mid, target, rel, now)
@@ -536,10 +574,16 @@ class Store:
             changed.append("expires_at")
         add = [t.strip().lower() for t in add_topics if t.strip()]
         remove = {t.strip().lower() for t in remove_topics if t.strip()}
+        dropped: list[str] = []
+        added_rows: list[sqlite3.Row] = []
         if add or remove:
             current = self._topic_names(memory_id)
-            final = [t for t in current if t not in remove] + [t for t in add if t not in current]
+            # Removing and re-adding the same topic in one call cancels out instead of churning rows.
+            dropped = [t for t in current if t in remove and t not in add]
+            added = {t for t in add if t not in current}
+            final = [t for t in current if t not in dropped] + sorted(added)
             topic_rows = self._resolve_topics(tenant, final)  # enforces >= MIN and existence
+            added_rows = [r for r in topic_rows if r["name"] in added]
             changed.append("topics")
         if not changed:
             raise StoreError("nothing to change: give old/new, summary, expires_at, add_topics or remove_topics")
@@ -550,9 +594,15 @@ class Store:
                 (body, new_summary, new_expiry, fmt(now), memory_id),
             )
             if add or remove:
-                self.conn.execute("DELETE FROM memory_topics WHERE memory_id = ?", (memory_id,))
+                for name in dropped:
+                    self.conn.execute(
+                        "UPDATE memory_topics SET removed_at = ? WHERE memory_id = ? AND removed_at IS NULL"
+                        " AND topic_id IN (SELECT id FROM topics WHERE tenant = ? AND name = ?)",
+                        (fmt(now), memory_id, tenant, name),
+                    )
                 self.conn.executemany(
-                    "INSERT INTO memory_topics (memory_id, topic_id) VALUES (?, ?)", [(memory_id, r["id"]) for r in topic_rows]
+                    "INSERT OR REPLACE INTO memory_topics (memory_id, topic_id, added_at, removed_at) VALUES (?, ?, ?, NULL)",
+                    [(memory_id, r["id"], fmt(now)) for r in added_rows],
                 )
             self._record_revision(memory_id, "edit:" + "+".join(changed), note, now)
             self._fts_upsert(memory_id)
@@ -697,11 +747,12 @@ class Store:
     # -- memories: read -----------------------------------------------------
 
     def _snapshot(self, row: sqlite3.Row, at: datetime) -> dict:
-        """The memory's summary/body/expiry as they stood at ``at``.
+        """The memory's summary/body/expiry/topics as they stood at ``at``.
 
         Rows changed after ``at`` are reconstructed from the latest revision
         recorded at or before it, so time travel sees what was true then, not
-        what the row says now. Topic membership is not versioned.
+        what the row says now. Topic membership comes from the versioned
+        memory_topics rows (added_at/removed_at).
         """
         at_s = fmt(at)
         snap = {"summary": row["summary"], "body": row["body"], "expires_at": row["expires_at"], "revision": row["revision"]}
@@ -713,6 +764,7 @@ class Store:
             ).fetchone()
             if rev is not None:
                 snap = dict(rev)
+        snap["topics"] = self._topic_names(row["id"], at)
         return snap
 
     @staticmethod
@@ -755,7 +807,7 @@ class Store:
             "as_of": fmt(at),
             "status": self._status_at(row, snap["expires_at"], at),
             "summary": snap["summary"],
-            "topics": self._topic_names(memory_id),
+            "topics": snap["topics"],
             "confidence": row["confidence"],
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
@@ -783,9 +835,9 @@ class Store:
     def history(self, tenant: str, memory_id: int) -> list[dict]:
         self._get(tenant, memory_id)
         return [
-            dict(r)
+            {**dict(r), "topics": [t for t in (r["topics"] or "").split(",") if t]}
             for r in self.conn.execute(
-                "SELECT revision, change_kind, note, changed_at, summary, body, expires_at FROM memory_revisions"
+                "SELECT revision, change_kind, note, changed_at, summary, body, expires_at, topics FROM memory_revisions"
                 " WHERE memory_id = ? ORDER BY revision",
                 (memory_id,),
             )
@@ -832,7 +884,7 @@ class Store:
             placeholders = ",".join("?" for _ in wanted)
             where.append(
                 f"m.id IN (SELECT mt.memory_id FROM memory_topics mt JOIN topics t ON t.id = mt.topic_id"
-                f" WHERE t.tenant = m.tenant AND t.name IN ({placeholders}))"
+                f" WHERE t.tenant = m.tenant AND mt.removed_at IS NULL AND t.name IN ({placeholders}))"
             )
             params.extend(wanted)
         expr = fts_query(query) if query else ""
@@ -892,7 +944,7 @@ class Store:
             "id": row["id"],
             "status": status,
             "summary": snap["summary"],
-            "topics": self._topic_names(row["id"]),
+            "topics": snap["topics"],
             "confidence": row["confidence"],
             "created_at": row["created_at"],
             "expires_at": snap["expires_at"],
@@ -967,7 +1019,7 @@ class Store:
                 FROM memory_topics x JOIN memory_topics y ON x.memory_id = y.memory_id AND x.topic_id < y.topic_id
                 JOIN topics a ON a.id = x.topic_id JOIN topics b ON b.id = y.topic_id
                 JOIN memories m ON m.id = x.memory_id
-                WHERE a.tenant = :tenant {active_clause()}
+                WHERE x.removed_at IS NULL AND y.removed_at IS NULL AND a.tenant = :tenant {active_clause()}
                 GROUP BY a.name, b.name ORDER BY n DESC, a.name, b.name
                 """,
                 {"tenant": tenant, "now": fmt(now)},
@@ -982,7 +1034,7 @@ class Store:
             root = add_topic_node(slug)
             rows = self.conn.execute(
                 f"SELECT m.* FROM memories m JOIN memory_topics mt ON mt.memory_id = m.id"
-                f" WHERE mt.topic_id = :tid {active_clause()} ORDER BY m.created_at",
+                f" WHERE mt.topic_id = :tid AND mt.removed_at IS NULL {active_clause()} ORDER BY m.created_at",
                 {"tid": trow["id"], "now": fmt(now)},
             ).fetchall()
             ids = set()

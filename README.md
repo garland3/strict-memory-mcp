@@ -57,7 +57,8 @@ It is time-aware. Every call has an `as_of` (default now) and returns only
 memories that were **valid at that moment**: created before it, not yet expired,
 not yet invalidated. Each hit's summary, expiry and status are reconstructed
 from the revision log as of that moment (so does `read_memory(as_of=...)`);
-ranking itself uses the current text, and topic membership is not versioned.
+ranking itself uses the current text, but topic membership is versioned too:
+each hit reports the topics the memory had at that moment.
 `include_expired` / `include_invalidated` open the archive.
 Each hit reports a `status` (`active`, `expired`, `invalidated`, `superseded`),
 its `superseded_by`, and its `link_count`. `expand=true` adds one hop of linked
