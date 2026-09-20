@@ -105,6 +105,10 @@ its `superseded_by`, and its `link_count`. `expand=true` adds one hop of linked
 memories for the top hits, each marked `via`, so a result set reads like a
 neighbourhood.
 
+#### Semantic ranking
+
+Set `STRICT_MEMORY_EMBED_API_KEY` (or `OPENAI_API_KEY`) to enable optional semantic retrieval. The configured OpenAI-compatible embedding model is fused with bm25 using reciprocal-rank fusion; without a key, search remains bm25/recency-only. Use `--embed-url`, `--embed-model`, or `--no-embed` to configure it, and `--backfill-embeddings` to populate embeddings for existing memories.
+
 ### Graph
 
 `memory_graph` returns three shapes, all as node/edge JSON plus a Mermaid

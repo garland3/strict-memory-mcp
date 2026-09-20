@@ -17,12 +17,15 @@ from __future__ import annotations
 
 import difflib
 import functools
+import hashlib
 import re
 import sqlite3
 import threading
 from collections.abc import Iterable
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+
+from .embeddings import Embedder, blob_vector, vector_blob
 
 # ---------------------------------------------------------------------------
 # Policy constants (the "strict" in strict memory). Kept together so the README
@@ -242,6 +245,14 @@ CREATE TABLE IF NOT EXISTS memory_revisions (
     changed_at  TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS memory_revisions_memory ON memory_revisions (memory_id, revision);
+CREATE TABLE IF NOT EXISTS memory_embeddings (
+    memory_id INTEGER PRIMARY KEY REFERENCES memories(id),
+    model TEXT NOT NULL,
+    dim INTEGER NOT NULL,
+    vector BLOB NOT NULL,
+    text_hash TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
 CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
     summary, topics, body, tokenize = 'porter unicode61'
 );
@@ -262,8 +273,9 @@ def _synchronized(method):
 class Store:
     """One SQLite file; every public method is tenant-scoped, serialized and atomic."""
 
-    def __init__(self, db_path: Path | str):
+    def __init__(self, db_path: Path | str, embedder: Embedder | None = None):
         self.db_path = Path(db_path)
+        self.embedder = embedder
         self._lock = threading.RLock()
         if str(db_path) != ":memory:":
             self.db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -278,6 +290,9 @@ class Store:
 
     def close(self) -> None:
         self.conn.close()
+        close = getattr(self.embedder, "close", None)
+        if close is not None:
+            close()
 
     def _migrate(self) -> None:
         """Idempotent upgrades for databases created before membership was versioned."""
@@ -452,6 +467,34 @@ class Store:
             (memory_id, row["summary"], topics.replace("-", " ") + " " + topics, row["body"]),
         )
 
+    def _embedding_text(self, memory_id: int) -> str:
+        row = self.conn.execute("SELECT summary, body FROM memories WHERE id = ?", (memory_id,)).fetchone()
+        return row["summary"] + " | " + " | ".join(self._topic_names(memory_id)) + " | " + row["body"][:500]
+
+    def _embed_after_commit(self, memory_id: int) -> None:
+        if self.embedder is None:
+            return
+        text = self._embedding_text(memory_id)
+        text_hash = hashlib.sha256(text.encode()).hexdigest()
+        try:
+            existing = self.conn.execute("SELECT model, dim, text_hash FROM memory_embeddings WHERE memory_id = ?", (memory_id,)).fetchone()
+            if (
+                existing
+                and existing["model"] == self.embedder.model
+                and (not self.embedder.dim or existing["dim"] == self.embedder.dim)
+                and existing["text_hash"] == text_hash
+            ):
+                return
+            vector = self.embedder.embed([text])[0]
+            dim = len(vector)
+            self.conn.execute(
+                "INSERT OR REPLACE INTO memory_embeddings (memory_id, model, dim, vector, text_hash, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+                (memory_id, self.embedder.model, dim, vector_blob(vector), text_hash, fmt(utcnow())),
+            )
+        except Exception:
+            # Embedding is deliberately best-effort after commit; the next backfill can retry it.
+            self.conn.execute("DELETE FROM memory_embeddings WHERE memory_id = ?", (memory_id,))
+
     def _topic_names(self, memory_id: int, at: datetime | None = None) -> list[str]:
         """Topic names on the memory now, or — with ``at`` — those it carried then."""
         live = "mt.removed_at IS NULL" if at is None else "mt.added_at <= ? AND (mt.removed_at IS NULL OR mt.removed_at > ?)"
@@ -517,6 +560,7 @@ class Store:
         except Exception:
             self._rollback()
             raise
+        self._embed_after_commit(mid)
         return self.read_memory(tenant, mid, now=now)
 
     def _get(self, tenant: str, memory_id: int) -> sqlite3.Row:
@@ -610,6 +654,7 @@ class Store:
         except Exception:
             self._rollback()
             raise
+        self._embed_after_commit(memory_id)
         return self.read_memory(tenant, memory_id, now=now)
 
     @_synchronized
@@ -647,6 +692,7 @@ class Store:
         except Exception:
             self._rollback()
             raise
+        self._embed_after_commit(memory_id)
         return self.read_memory(tenant, memory_id, now=now)
 
     @_synchronized
@@ -906,7 +952,8 @@ class Store:
         # Without as_of the SQL predicates are exact and LIMIT can run in SQL.
         # With as_of, lifecycle is only known after the snapshot, so fetch every
         # candidate and paginate after filtering (-1 = no SQL limit).
-        fetch = -1 if as_of else limit + 1
+        hybrid = self.embedder is not None and bool(query and query.strip())
+        fetch = -1 if as_of else (max(limit * 4, 50) if hybrid else limit + 1)
         if expr:
             weights = "10.0, 6.0, 0.0" if scope == "summary" else "10.0, 6.0, 1.0"
             sql = (
@@ -924,7 +971,61 @@ class Store:
             rows = self.conn.execute(sql, [*params, fetch]).fetchall()
         # The SQL predicates use the current row; re-check against the snapshot
         # at ``at`` so an expiry that was later changed still reads as it was.
-        results = [b for b in (self._brief(r, at) for r in rows) if self._visible(b["status"], include_expired, include_invalidated)]
+        eligible = [
+            r
+            for r in rows
+            if self._visible(self._status_at(r, self._snapshot(r, at)["expires_at"], at), include_expired, include_invalidated)
+        ]
+        ranking = "recency" if not expr else "bm25"
+        score_by_id = {}
+        if hybrid:
+            try:
+                query_vector = self.embedder.embed([query])[0]
+                candidate_sql = "SELECT m.* FROM memories m WHERE " + " AND ".join(where)
+                # This intentionally scans eligible memories in Python; it is simple and acceptable below roughly 50k memories.
+                candidates = self.conn.execute(candidate_sql, params).fetchall()
+                candidates = [
+                    r
+                    for r in candidates
+                    if self._visible(self._status_at(r, self._snapshot(r, at)["expires_at"], at), include_expired, include_invalidated)
+                ]
+                cosine_rows = []
+                norm_a = sum(value * value for value in query_vector) ** 0.5
+                for candidate in candidates:
+                    stored = self.conn.execute("SELECT vector FROM memory_embeddings WHERE memory_id = ?", (candidate["id"],)).fetchone()
+                    if stored is None:
+                        continue
+                    vector = blob_vector(stored["vector"])
+                    norm_b = sum(value * value for value in vector) ** 0.5
+                    cosine = (
+                        sum(a * b for a, b in zip(query_vector, vector, strict=True)) / (norm_a * norm_b)
+                        if norm_a and norm_b
+                        else 0.0
+                    )
+                    cosine_rows.append((cosine, candidate))
+                cosine_rows.sort(key=lambda item: (-item[0], -item[1]["id"]))
+                cosine_rows = cosine_rows[:50]
+                bm25_rank = {row["id"]: index for index, row in enumerate(eligible, 1)}
+                cosine_rank = {row["id"]: index for index, (_, row) in enumerate(cosine_rows, 1)}
+                ordered = {row["id"]: row for row in eligible}
+                ordered.update({row["id"]: row for _, row in cosine_rows})
+                eligible = sorted(ordered.values(), key=lambda row: -(
+                    1 / (60 + bm25_rank.get(row["id"], 10**9)) + 1 / (60 + cosine_rank.get(row["id"], 10**9))
+                ))
+                score_by_id = {
+                    row["id"]: 1 / (60 + bm25_rank.get(row["id"], 10**9))
+                    + 1 / (60 + cosine_rank.get(row["id"], 10**9))
+                    for row in eligible
+                }
+                ranking = "hybrid"
+            except Exception:
+                hybrid = False
+        results = []
+        for row in eligible:
+            brief = self._brief(row, at)
+            if ranking == "hybrid":
+                brief["score"] = score_by_id[row["id"]]
+            results.append(brief)
         truncated = len(results) > limit
         results = results[:limit]
         if expand and results:
@@ -949,7 +1050,32 @@ class Store:
             "query": expr or None,
             "results": results,
             "truncated": truncated,
+            "ranking": ranking,
         }
+
+    @_synchronized
+    def backfill_embeddings(self, tenant: str | None = None, limit: int = 500) -> dict:
+        if self.embedder is None:
+            return {"embedded": 0, "skipped": 0, "failed": 0}
+        params = []
+        sql = "SELECT id FROM memories"
+        if tenant is not None:
+            sql += " WHERE tenant = ?"
+            params.append(tenant)
+        sql += " ORDER BY id LIMIT ?"
+        rows = self.conn.execute(sql, [*params, limit]).fetchall()
+        embedded = skipped = failed = 0
+        for row in rows:
+            before = self.conn.execute("SELECT model, text_hash FROM memory_embeddings WHERE memory_id = ?", (row["id"],)).fetchone()
+            self._embed_after_commit(row["id"])
+            after = self.conn.execute("SELECT model, text_hash FROM memory_embeddings WHERE memory_id = ?", (row["id"],)).fetchone()
+            if after is None:
+                failed += 1
+            elif before and before["model"] == after["model"] and before["text_hash"] == after["text_hash"]:
+                skipped += 1
+            else:
+                embedded += 1
+        return {"embedded": embedded, "skipped": skipped, "failed": failed}
 
     def _brief(self, row: sqlite3.Row, at: datetime) -> dict:
         links = self._links_of(row["id"], at)
