@@ -149,6 +149,6 @@ def test_local_embedder_is_lazy_and_paraphrase_aware():
     assert emb.dim == len(a) == 384
 
     def cos(x, y):
-        return sum(p * q for p, q in zip(x, y))
+        return sum(p * q for p, q in zip(x, y, strict=True))
 
     assert cos(a, b) > cos(a, c)

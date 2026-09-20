@@ -1331,7 +1331,8 @@ class Store:
                 FROM memory_topics x JOIN memory_topics y ON x.memory_id = y.memory_id AND x.topic_id < y.topic_id
                 JOIN topics a ON a.id = x.topic_id JOIN topics b ON b.id = y.topic_id
                 JOIN memories m ON m.id = x.memory_id
-                WHERE x.removed_at IS NULL AND y.removed_at IS NULL AND a.tenant = :tenant AND a.merged_into IS NULL AND b.merged_into IS NULL {active_clause()}
+                WHERE x.removed_at IS NULL AND y.removed_at IS NULL AND a.tenant = :tenant
+                  AND a.merged_into IS NULL AND b.merged_into IS NULL {active_clause()}
                 GROUP BY a.name, b.name ORDER BY n DESC, a.name, b.name
                 """,
                 {"tenant": tenant, "now": fmt(now)},
