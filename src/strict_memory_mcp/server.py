@@ -13,6 +13,7 @@ from pydantic import Field
 
 from . import store as storemod
 from .config import ServerConfig, get_config, is_configured
+from .embeddings import embedder_from_env
 from .store import Store, StoreError
 
 _INSTRUCTIONS = (
@@ -49,7 +50,7 @@ def get_store() -> Store:
     if _store is None or _store.db_path != cfg.db_path:
         if _store is not None:
             _store.close()
-        _store = Store(cfg.db_path)
+        _store = Store(cfg.db_path, embedder=embedder_from_env(cfg))
     return _store
 
 

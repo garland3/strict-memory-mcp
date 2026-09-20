@@ -6,7 +6,7 @@ import sys
 from pathlib import Path
 
 from .config import ServerConfig, set_config
-from .server import mcp, register_tools
+from .server import get_store, mcp, register_tools
 
 
 def _env_bool(name: str, default: bool = False) -> bool:
@@ -33,6 +33,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--host", default=os.environ.get("STRICT_MEMORY_HOST", "127.0.0.1"))
     parser.add_argument("--port", type=int, default=int(os.environ.get("STRICT_MEMORY_PORT", "8104")))
     parser.add_argument("--list-tools", action="store_true", help="Print the registered tool names and exit")
+    parser.add_argument("--embed-url", default=os.environ.get("STRICT_MEMORY_EMBED_URL"), help="OpenAI-compatible embedding API base URL")
+    parser.add_argument("--embed-model", default=os.environ.get("STRICT_MEMORY_EMBED_MODEL"), help="Embedding model name")
+    parser.add_argument(
+        "--no-embed", action="store_true", default=_env_bool("STRICT_MEMORY_NO_EMBED"), help="Disable semantic embedding retrieval"
+    )
+    parser.add_argument("--backfill-embeddings", action="store_true", help="Embed existing memories and exit")
     return parser
 
 
@@ -50,9 +56,15 @@ def main(argv: list[str] | None = None) -> None:
         multi_tenant=args.multi_tenant,
         host=args.host,
         port=args.port,
+        embed_url=args.embed_url,
+        embed_model=args.embed_model,
+        no_embed=args.no_embed,
     )
     set_config(cfg)
     register_tools(cfg)
+    if args.backfill_embeddings:
+        print(get_store().backfill_embeddings())
+        return
     if args.list_tools:
         import asyncio
 
