@@ -1,7 +1,7 @@
 """SQLite-backed store for strict, topic-governed memories.
 
 Design in one paragraph: every memory is a one-sentence *summary* plus a
-Markdown *body*, belongs to at least three topics drawn from a strict,
+Markdown *body*, belongs to at least two topics drawn from a strict,
 model-curated topic list, carries a server-stamped creation time and an
 optional expiry, and is never deleted. Retrieval ranks the summary and the
 topic list first (FTS5 + bm25), is aware of time (what was valid *as of* a
@@ -28,7 +28,7 @@ from pathlib import Path
 # Policy constants (the "strict" in strict memory). Kept together so the README
 # can point at one place.
 
-MIN_TOPICS_PER_MEMORY = 3
+MIN_TOPICS_PER_MEMORY = 2
 TOPIC_NAME_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 TOPIC_NAME_MIN, TOPIC_NAME_MAX = 3, 48
 TOPIC_DESCRIPTION_MIN, TOPIC_DESCRIPTION_MAX = 10, 300

@@ -17,12 +17,12 @@ from .store import Store, StoreError
 
 _INSTRUCTIONS = (
     "Strict durable memory. Every memory is a one-sentence summary plus a Markdown body, belongs to at "
-    "least three topics from a strict topic list, is stamped with its creation time, may carry an expiry, "
+    "least two topics from a strict topic list, is stamped with its creation time, may carry an expiry, "
     "and is never deleted: invalidate_memory retires it (optionally naming a successor) and every change "
     "keeps a revision. "
     "Workflow: call list_topics first. If nothing fits, create_topic with a name, a description, and a "
     "justification that explains why no existing topic covers it (the server rejects near-duplicates "
-    "unless the justification names them). Then write_memory with summary, body, and >=3 topics; add "
+    "unless the justification names them). Then write_memory with summary, body, and >=2 topics; add "
     "expires_at for facts that go stale (e.g. '30d', '2026-12-31'). "
     "search_memories ranks by summary and topic names (bm25; body only with scope='full') and is "
     "time-aware: as_of returns what was valid at that moment; expand=true pulls in linked neighbours. "
@@ -105,7 +105,7 @@ def list_topics(
     """List the strict topic list with memory counts. Call this before writing a memory.
 
     Returns [{name, description, created_at, memory_count, active_count}]. Every memory must cite at
-    least three of these names; if none fit, use create_topic.
+    least two of these names; if none fit, use create_topic.
     """
     return _dump(get_store().list_topics(_tenant(_atlas_user), query))
 
@@ -152,7 +152,7 @@ def write_memory(
     _atlas_user: _AtlasUser = None,
 ) -> str:
     """Create a memory. Creation time is stamped by the server; the summary must be one sentence; at least
-    three existing topics are required. Returns the stored memory including its new id.
+    two existing topics are required. Returns the stored memory including its new id.
     """
     parsed = []
     for item in links or []:
@@ -228,7 +228,7 @@ def edit_memory(
     summary: Annotated[str | None, Field(description="New one-sentence summary")] = None,
     expires_at: Annotated[str | None, Field(description="New expiry (ISO/relative) or 'never'")] = None,
     add_topics: Annotated[list[str] | None, Field(description="Topics to add")] = None,
-    remove_topics: Annotated[list[str] | None, Field(description="Topics to remove (at least 3 must remain)")] = None,
+    remove_topics: Annotated[list[str] | None, Field(description="Topics to remove (at least 2 must remain)")] = None,
     note: Annotated[str | None, Field(description="Why this edit was made; stored in the revision log")] = None,
     _atlas_user: _AtlasUser = None,
 ) -> str:

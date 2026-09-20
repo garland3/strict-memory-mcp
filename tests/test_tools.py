@@ -47,8 +47,8 @@ def test_end_to_end_flow():
 
 def test_policy_errors_become_tool_errors():
     seed()
-    with pytest.raises(ToolError, match="at least 3"):
-        server.write_memory("Only two topics is not enough here.", "b", ["alpha-topic", "beta-topic"])
+    with pytest.raises(ToolError, match="at least 2"):
+        server.write_memory("Only one topic is not enough here.", "b", ["alpha-topic"])
     with pytest.raises(ToolError, match="one complete sentence"):
         server.write_memory("no period at the end here", "b", ["alpha-topic", "beta-topic", "gamma-topic"])
     with pytest.raises(ToolError, match="looks close"):

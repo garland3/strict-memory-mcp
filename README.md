@@ -12,7 +12,7 @@ Every memory:
 - starts with a **one-sentence summary** (15–240 chars, exactly one sentence);
   this is what search ranks
 - has a Markdown **body** (up to 64 KB) for detail, evidence and caveats
-- belongs to **at least three topics** from a strict, model-curated topic list
+- belongs to **at least two topics** from a strict, model-curated topic list
 - gets a server-stamped **`created_at`**; the model may add an **`expires_at`**
   (`2026-12-31`, `7d`, `2w`, `6m`, `1y`) for facts that go stale
 - carries a **confidence**: `observed`, `stated` (default) or `inferred`

@@ -121,12 +121,12 @@ def test_list_topics_counts(store):
 # --- memories --------------------------------------------------------------
 
 
-def test_write_requires_three_existing_topics(store):
+def test_write_requires_two_existing_topics(store):
     seed_topics(store)
-    with pytest.raises(StoreError, match="at least 3"):
-        write(store, topics=("atlas-deployment", "network-ports"))
-    with pytest.raises(StoreError, match="at least 3"):
-        write(store, topics=("atlas-deployment", "network-ports", "network-ports"))
+    with pytest.raises(StoreError, match="at least 2"):
+        write(store, topics=("atlas-deployment",))
+    with pytest.raises(StoreError, match="at least 2"):
+        write(store, topics=("atlas-deployment", "atlas-deployment"))
     with pytest.raises(StoreError, match="unknown topic.*'networking'.*did you mean network-ports"):
         write(store, topics=("atlas-deployment", "networking", "kubernetes-cluster"))
 
@@ -174,8 +174,8 @@ def test_edit_summary_expiry_topics(store):
     assert m["summary"] == "Traefik owns 8080 on every interface."
     assert m["expires_at"] == fmt(NOW + timedelta(days=365))
     assert m["topics"] == ["atlas-deployment", "kubernetes-cluster", "user-preferences"]
-    with pytest.raises(StoreError, match="at least 3"):
-        store.edit_memory("", 1, remove_topics=["user-preferences"])
+    with pytest.raises(StoreError, match="at least 2"):
+        store.edit_memory("", 1, remove_topics=["user-preferences", "kubernetes-cluster"])
     hist = store.history("", 1)
     assert hist[-1]["change_kind"] == "edit:summary+expires_at+topics"
     assert hist[-1]["note"] == "clarified"
