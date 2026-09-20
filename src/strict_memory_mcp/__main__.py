@@ -1,0 +1,69 @@
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+from pathlib import Path
+
+from .config import ServerConfig, set_config
+from .server import mcp, register_tools
+
+
+def _env_bool(name: str, default: bool = False) -> bool:
+    value = os.environ.get(name)
+    if value is None:
+        return default
+    return value.strip().lower() in ("1", "true", "yes", "on")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="strict-memory-mcp",
+        description="MCP server for strict, topic-governed durable memory (SQLite).",
+    )
+    default_db = os.environ.get("STRICT_MEMORY_DB", "~/ATLAS-GROUP/strict-memory-mcp/data/strict-memory.db")
+    parser.add_argument("--db", type=Path, default=Path(default_db), help="SQLite file (created if missing)")
+    parser.add_argument("--read-only", action="store_true", default=_env_bool("STRICT_MEMORY_READ_ONLY"),
+                        help="Register only the read tools")
+    parser.add_argument("--multi-tenant", action="store_true", default=_env_bool("STRICT_MEMORY_MULTI_TENANT"),
+                        help="Namespace topics and memories per injected _atlas_user (ATLAS deployments)")
+    parser.add_argument("--transport", choices=("stdio", "http"), default=os.environ.get("STRICT_MEMORY_TRANSPORT", "stdio"))
+    parser.add_argument("--stdio", action="store_true", help="Shorthand for --transport stdio")
+    parser.add_argument("--http", action="store_true", help="Shorthand for --transport http")
+    parser.add_argument("--host", default=os.environ.get("STRICT_MEMORY_HOST", "127.0.0.1"))
+    parser.add_argument("--port", type=int, default=int(os.environ.get("STRICT_MEMORY_PORT", "8104")))
+    parser.add_argument("--list-tools", action="store_true", help="Print the registered tool names and exit")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> None:
+    args = build_parser().parse_args(argv)
+    transport = "http" if args.http else ("stdio" if args.stdio else args.transport)
+    cfg = ServerConfig(
+        db_path=args.db.expanduser().resolve(),
+        read_only=args.read_only,
+        multi_tenant=args.multi_tenant,
+        host=args.host,
+        port=args.port,
+    )
+    set_config(cfg)
+    register_tools(cfg)
+    if args.list_tools:
+        import asyncio
+
+        from fastmcp import Client
+
+        async def _names() -> list[str]:
+            async with Client(mcp) as client:
+                return sorted(t.name for t in await client.list_tools())
+
+        print("\n".join(asyncio.run(_names())))
+        return
+    if transport == "http":
+        mcp.run(transport="http", host=cfg.host, port=cfg.port)
+    else:
+        mcp.run(transport="stdio", show_banner=False)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

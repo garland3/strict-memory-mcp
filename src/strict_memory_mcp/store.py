@@ -1,0 +1,974 @@
+"""SQLite-backed store for strict, topic-governed memories.
+
+Design in one paragraph: every memory is a one-sentence *summary* plus a
+Markdown *body*, belongs to at least three topics drawn from a strict,
+model-curated topic list, carries a server-stamped creation time and an
+optional expiry, and is never deleted. Retrieval ranks the summary and the
+topic list first (FTS5 + bm25), is aware of time (what was valid *as of* a
+moment), and can follow explicit typed links between memories. Every mutation
+appends a revision row so history is auditable.
+
+The module is deliberately free of MCP concerns: it takes a ``tenant`` string
+and a ``now`` timestamp and raises ``StoreError`` with messages written for a
+model to read and act on.
+"""
+
+from __future__ import annotations
+
+import difflib
+import re
+import sqlite3
+from collections.abc import Iterable
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+# ---------------------------------------------------------------------------
+# Policy constants (the "strict" in strict memory). Kept together so the README
+# can point at one place.
+
+MIN_TOPICS_PER_MEMORY = 3
+TOPIC_NAME_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
+TOPIC_NAME_MIN, TOPIC_NAME_MAX = 3, 48
+TOPIC_DESCRIPTION_MIN, TOPIC_DESCRIPTION_MAX = 10, 300
+TOPIC_JUSTIFICATION_MIN = 20
+NEAR_DUPLICATE_RATIO = 0.8  # difflib ratio on names above which a topic is "near" another
+SUMMARY_MIN, SUMMARY_MAX = 15, 240
+BODY_MAX = 64 * 1024
+REASON_MIN = 10
+RELATIONS = ("supersedes", "supports", "contradicts", "elaborates", "depends-on", "related")
+CONFIDENCE = ("observed", "stated", "inferred")
+
+_STOPWORDS = {
+    "a", "an", "and", "are", "as", "at", "be", "by", "for", "from", "how", "i", "in", "is", "it",
+    "of", "on", "or", "that", "the", "this", "to", "was", "what", "when", "where", "which", "who",
+    "with", "you", "your", "me", "my", "we", "our", "do", "does", "did", "about",
+}
+
+_RELATIVE_RE = re.compile(r"^(\d+)\s*([hdwmy])$", re.IGNORECASE)
+
+
+class StoreError(ValueError):
+    """Raised for any policy or lookup failure; the message is model-facing."""
+
+
+# ---------------------------------------------------------------------------
+# Time helpers
+
+
+def utcnow() -> datetime:
+    return datetime.now(timezone.utc).replace(microsecond=0)
+
+
+def fmt(dt: datetime) -> str:
+    """Canonical storage format: ``YYYY-MM-DDTHH:MM:SSZ`` (sorts lexically)."""
+    return dt.astimezone(timezone.utc).replace(microsecond=0).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def parse_when(value: str, now: datetime) -> datetime:
+    """Parse an absolute ISO-8601 stamp or a relative span like ``7d``, ``12h``, ``2w``, ``6m``, ``1y``."""
+    text = value.strip()
+    m = _RELATIVE_RE.match(text)
+    if m:
+        n, unit = int(m.group(1)), m.group(2).lower()
+        delta = {
+            "h": timedelta(hours=n),
+            "d": timedelta(days=n),
+            "w": timedelta(weeks=n),
+            "m": timedelta(days=30 * n),
+            "y": timedelta(days=365 * n),
+        }[unit]
+        return now + delta
+    try:
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise StoreError(
+            f"could not parse time {value!r}; use ISO-8601 (2026-12-31 or 2026-12-31T08:00:00Z) "
+            "or a relative span like 12h, 7d, 2w, 6m, 1y"
+        ) from exc
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt
+
+
+def parse_expiry(value: str | None, now: datetime) -> str | None:
+    """Validate an optional expiry; ``None``/``never``/``durable`` mean no expiry."""
+    if value is None:
+        return None
+    if value.strip().lower() in ("", "never", "none", "durable", "permanent"):
+        return None
+    dt = parse_when(value, now)
+    if dt <= now:
+        raise StoreError(f"expires_at {value!r} resolves to {fmt(dt)}, which is not in the future")
+    return fmt(dt)
+
+
+# ---------------------------------------------------------------------------
+# Validation helpers
+
+
+def validate_summary(summary: str) -> str:
+    text = " ".join(summary.split())
+    if len(text) < SUMMARY_MIN:
+        raise StoreError(f"summary is too short ({len(text)} chars; minimum {SUMMARY_MIN}); state the fact in one full sentence")
+    if len(text) > SUMMARY_MAX:
+        raise StoreError(f"summary is too long ({len(text)} chars; maximum {SUMMARY_MAX}); keep it to one sentence and put detail in body")
+    if text[-1] not in ".!?":
+        raise StoreError("summary must be one complete sentence ending with a period")
+    # A terminator followed by whitespace and an uppercase letter is a second sentence.
+    if re.search(r"[.!?]\s+[A-Z(\"']", text[:-1]):
+        raise StoreError("summary must be exactly one sentence; move the rest into body")
+    return text
+
+
+def validate_body(body: str) -> str:
+    text = body.strip("\n")
+    if not text.strip():
+        raise StoreError("body must not be empty; if the summary says it all, repeat it as the body")
+    if len(text.encode("utf-8")) > BODY_MAX:
+        raise StoreError(f"body exceeds {BODY_MAX // 1024} KB; split it into several memories linked with link_memories")
+    return text
+
+
+def validate_topic_name(name: str) -> str:
+    slug = name.strip().lower()
+    if not (TOPIC_NAME_MIN <= len(slug) <= TOPIC_NAME_MAX) or not TOPIC_NAME_RE.match(slug):
+        raise StoreError(
+            f"topic name {name!r} is invalid; use {TOPIC_NAME_MIN}-{TOPIC_NAME_MAX} lowercase letters, digits and single hyphens, "
+            "e.g. 'atlas-deployment'"
+        )
+    return slug
+
+
+def validate_reason(reason: str, what: str) -> str:
+    text = " ".join(reason.split())
+    if len(text) < REASON_MIN:
+        raise StoreError(f"{what} must explain why in at least {REASON_MIN} characters")
+    return text
+
+
+def sanitize_tenant(user: str | None, multi_tenant: bool) -> str:
+    """Map the injected ATLAS user to a tenant key. Single-tenant mode always yields ''."""
+    if not multi_tenant:
+        return ""
+    if not user or not user.strip():
+        raise StoreError("multi-tenant mode is on but no _atlas_user was injected; refusing to touch a shared namespace")
+    slug = user.strip().lower().replace("@", "_").replace(".", "_")
+    if not re.match(r"^[a-z0-9_-]+$", slug):
+        raise StoreError(f"cannot derive a tenant key from user {user!r}")
+    return slug
+
+
+def fts_query(query: str) -> str:
+    """Turn free text into a forgiving FTS5 expression: prefix-matched tokens joined by OR.
+
+    OR (not AND) so a whole sentence still ranks the best partial matches
+    instead of matching nothing; bm25 then orders by how much matched.
+    Quoted "exact phrase" segments are kept as phrases.
+    """
+    phrases = re.findall(r'"([^"]+)"', query)
+    rest = re.sub(r'"[^"]+"', " ", query)
+    tokens = [t for t in re.findall(r"[A-Za-z0-9_]+", rest.lower()) if t not in _STOPWORDS and len(t) > 1]
+    parts = [f'"{p.strip()}"' for p in phrases if p.strip()]
+    parts += [f'"{t}"*' for t in tokens]
+    return " OR ".join(parts)
+
+
+# ---------------------------------------------------------------------------
+# Schema
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS topics (
+    id            INTEGER PRIMARY KEY,
+    tenant        TEXT NOT NULL DEFAULT '',
+    name          TEXT NOT NULL,
+    description   TEXT NOT NULL,
+    justification TEXT NOT NULL,
+    created_at    TEXT NOT NULL,
+    UNIQUE (tenant, name)
+);
+CREATE TABLE IF NOT EXISTS memories (
+    id                  INTEGER PRIMARY KEY,
+    tenant              TEXT NOT NULL DEFAULT '',
+    summary             TEXT NOT NULL,
+    body                TEXT NOT NULL,
+    confidence          TEXT NOT NULL DEFAULT 'stated',
+    created_at          TEXT NOT NULL,
+    updated_at          TEXT NOT NULL,
+    expires_at          TEXT,
+    invalidated_at      TEXT,
+    invalidation_reason TEXT,
+    superseded_by       INTEGER REFERENCES memories(id),
+    revision            INTEGER NOT NULL DEFAULT 1
+);
+CREATE INDEX IF NOT EXISTS memories_tenant_created ON memories (tenant, created_at);
+CREATE TABLE IF NOT EXISTS memory_topics (
+    memory_id INTEGER NOT NULL REFERENCES memories(id),
+    topic_id  INTEGER NOT NULL REFERENCES topics(id),
+    PRIMARY KEY (memory_id, topic_id)
+);
+CREATE INDEX IF NOT EXISTS memory_topics_topic ON memory_topics (topic_id);
+CREATE TABLE IF NOT EXISTS memory_links (
+    from_id    INTEGER NOT NULL REFERENCES memories(id),
+    to_id      INTEGER NOT NULL REFERENCES memories(id),
+    relation   TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (from_id, to_id, relation)
+);
+CREATE INDEX IF NOT EXISTS memory_links_to ON memory_links (to_id);
+CREATE TABLE IF NOT EXISTS memory_revisions (
+    id          INTEGER PRIMARY KEY,
+    memory_id   INTEGER NOT NULL REFERENCES memories(id),
+    revision    INTEGER NOT NULL,
+    change_kind TEXT NOT NULL,
+    note        TEXT,
+    summary     TEXT NOT NULL,
+    body        TEXT NOT NULL,
+    expires_at  TEXT,
+    changed_at  TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS memory_revisions_memory ON memory_revisions (memory_id, revision);
+CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
+    summary, topics, body, tokenize = 'porter unicode61'
+);
+"""
+
+
+class Store:
+    """One SQLite file; every public method is tenant-scoped and atomic."""
+
+    def __init__(self, db_path: Path | str):
+        self.db_path = Path(db_path)
+        if str(db_path) != ":memory:":
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.conn = sqlite3.connect(str(db_path), isolation_level=None, check_same_thread=False)
+        self.conn.row_factory = sqlite3.Row
+        self.conn.execute("PRAGMA foreign_keys = ON")
+        if str(db_path) != ":memory:":
+            self.conn.execute("PRAGMA journal_mode = WAL")
+        self.conn.execute("PRAGMA synchronous = FULL")
+        self.conn.executescript(_SCHEMA)
+
+    def close(self) -> None:
+        self.conn.close()
+
+    # -- transactions -------------------------------------------------------
+
+    def _begin(self) -> None:
+        self.conn.execute("BEGIN IMMEDIATE")
+
+    def _commit(self) -> None:
+        self.conn.execute("COMMIT")
+
+    def _rollback(self) -> None:
+        try:
+            self.conn.execute("ROLLBACK")
+        except sqlite3.OperationalError:
+            pass
+
+    # -- topics -------------------------------------------------------------
+
+    def list_topics(self, tenant: str, query: str | None = None, now: datetime | None = None) -> list[dict]:
+        now = now or utcnow()
+        rows = self.conn.execute(
+            """
+            SELECT t.id, t.name, t.description, t.justification, t.created_at,
+                   COUNT(mt.memory_id) AS memory_count,
+                   SUM(CASE WHEN m.invalidated_at IS NULL AND (m.expires_at IS NULL OR m.expires_at > ?)
+                            THEN 1 ELSE 0 END) AS active_count
+            FROM topics t
+            LEFT JOIN memory_topics mt ON mt.topic_id = t.id
+            LEFT JOIN memories m ON m.id = mt.memory_id
+            WHERE t.tenant = ?
+            GROUP BY t.id ORDER BY t.name
+            """,
+            (fmt(now), tenant),
+        ).fetchall()
+        out = []
+        needle = (query or "").strip().lower()
+        for r in rows:
+            if needle and needle not in r["name"] and needle not in r["description"].lower():
+                continue
+            out.append(
+                {
+                    "name": r["name"],
+                    "description": r["description"],
+                    "created_at": r["created_at"],
+                    "memory_count": r["memory_count"],
+                    "active_count": r["active_count"] or 0,
+                }
+            )
+        return out
+
+    def _topic_rows(self, tenant: str) -> list[sqlite3.Row]:
+        return self.conn.execute("SELECT id, name, description FROM topics WHERE tenant = ?", (tenant,)).fetchall()
+
+    def similar_topics(self, tenant: str, name: str, description: str = "") -> list[dict]:
+        """Existing topics whose name is close to ``name`` (ratio >= NEAR_DUPLICATE_RATIO) or share a token."""
+        name_tokens = set(name.split("-"))
+        desc_tokens = {t for t in re.findall(r"[a-z0-9]+", description.lower()) if t not in _STOPWORDS}
+        hits = []
+        for r in self._topic_rows(tenant):
+            ratio = difflib.SequenceMatcher(None, name, r["name"]).ratio()
+            other_tokens = set(r["name"].split("-"))
+            other_desc = {t for t in re.findall(r"[a-z0-9]+", r["description"].lower()) if t not in _STOPWORDS}
+            shared_name = name_tokens & other_tokens
+            desc_overlap = len(desc_tokens & other_desc) / max(1, len(desc_tokens | other_desc))
+            if ratio >= NEAR_DUPLICATE_RATIO or shared_name or desc_overlap >= 0.5:
+                hits.append(
+                    {
+                        "name": r["name"],
+                        "description": r["description"],
+                        "name_similarity": round(ratio, 2),
+                        "shared_words": sorted(shared_name),
+                        "description_overlap": round(desc_overlap, 2),
+                    }
+                )
+        hits.sort(key=lambda h: (-h["name_similarity"], -h["description_overlap"], h["name"]))
+        return hits
+
+    def create_topic(
+        self, tenant: str, name: str, description: str, justification: str, now: datetime | None = None
+    ) -> dict:
+        now = now or utcnow()
+        slug = validate_topic_name(name)
+        desc = " ".join(description.split())
+        if not (TOPIC_DESCRIPTION_MIN <= len(desc) <= TOPIC_DESCRIPTION_MAX):
+            raise StoreError(
+                f"description must be {TOPIC_DESCRIPTION_MIN}-{TOPIC_DESCRIPTION_MAX} characters describing what belongs in the topic"
+            )
+        just = " ".join(justification.split())
+        if len(just) < TOPIC_JUSTIFICATION_MIN:
+            raise StoreError(
+                f"justification must be at least {TOPIC_JUSTIFICATION_MIN} characters explaining why no existing topic fits"
+            )
+        existing = self.conn.execute("SELECT 1 FROM topics WHERE tenant = ? AND name = ?", (tenant, slug)).fetchone()
+        if existing:
+            raise StoreError(f"topic '{slug}' already exists; use it instead of creating a duplicate")
+        near = self.similar_topics(tenant, slug, desc)
+        unaddressed = [h["name"] for h in near if h["name"] not in just.lower()]
+        if unaddressed:
+            listing = "; ".join(f"'{h['name']}' ({h['description']})" for h in near if h["name"] in unaddressed)
+            raise StoreError(
+                f"topic '{slug}' looks close to existing topic(s): {listing}. "
+                "Either use one of them, or resubmit with a justification that names each of these topics "
+                "and states what would belong here but not there."
+            )
+        self.conn.execute(
+            "INSERT INTO topics (tenant, name, description, justification, created_at) VALUES (?, ?, ?, ?, ?)",
+            (tenant, slug, desc, just, fmt(now)),
+        )
+        return {"name": slug, "description": desc, "created_at": fmt(now), "compared_against": [h["name"] for h in near]}
+
+    def _resolve_topics(self, tenant: str, names: Iterable[str]) -> list[sqlite3.Row]:
+        wanted: list[str] = []
+        for n in names:
+            slug = n.strip().lower()
+            if slug and slug not in wanted:
+                wanted.append(slug)
+        if len(wanted) < MIN_TOPICS_PER_MEMORY:
+            raise StoreError(
+                f"a memory needs at least {MIN_TOPICS_PER_MEMORY} distinct topics (got {len(wanted)}); "
+                "call list_topics to pick existing ones or create_topic to add one"
+            )
+        rows = self._topic_rows(tenant)
+        by_name = {r["name"]: r for r in rows}
+        missing = [w for w in wanted if w not in by_name]
+        if missing:
+            hints = []
+            for m in missing:
+                close = difflib.get_close_matches(m, list(by_name), n=3, cutoff=0.5)
+                hints.append(f"'{m}'" + (f" (did you mean {', '.join(close)}?)" if close else ""))
+            raise StoreError(
+                "unknown topic(s): " + ", ".join(hints) + ". Topics are a strict list: call list_topics, "
+                "or create_topic with a name, description and justification."
+            )
+        return [by_name[w] for w in wanted]
+
+    # -- memories: write ----------------------------------------------------
+
+    def _fts_upsert(self, memory_id: int) -> None:
+        row = self.conn.execute("SELECT summary, body FROM memories WHERE id = ?", (memory_id,)).fetchone()
+        topics = " ".join(self._topic_names(memory_id))
+        self.conn.execute("DELETE FROM memories_fts WHERE rowid = ?", (memory_id,))
+        self.conn.execute(
+            "INSERT INTO memories_fts (rowid, summary, topics, body) VALUES (?, ?, ?, ?)",
+            (memory_id, row["summary"], topics.replace("-", " ") + " " + topics, row["body"]),
+        )
+
+    def _topic_names(self, memory_id: int) -> list[str]:
+        return [
+            r["name"]
+            for r in self.conn.execute(
+                "SELECT t.name FROM memory_topics mt JOIN topics t ON t.id = mt.topic_id WHERE mt.memory_id = ? ORDER BY t.name",
+                (memory_id,),
+            )
+        ]
+
+    def _record_revision(self, memory_id: int, kind: str, note: str | None, now: datetime) -> None:
+        row = self.conn.execute("SELECT revision, summary, body, expires_at FROM memories WHERE id = ?", (memory_id,)).fetchone()
+        self.conn.execute(
+            "INSERT INTO memory_revisions (memory_id, revision, change_kind, note, summary, body, expires_at, changed_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (memory_id, row["revision"], kind, note, row["summary"], row["body"], row["expires_at"], fmt(now)),
+        )
+
+    def write_memory(
+        self,
+        tenant: str,
+        summary: str,
+        body: str,
+        topics: Iterable[str],
+        expires_at: str | None = None,
+        confidence: str = "stated",
+        links: Iterable[tuple[int, str]] = (),
+        now: datetime | None = None,
+    ) -> dict:
+        now = now or utcnow()
+        summary = validate_summary(summary)
+        body = validate_body(body)
+        if confidence not in CONFIDENCE:
+            raise StoreError(f"confidence must be one of {', '.join(CONFIDENCE)}")
+        expiry = parse_expiry(expires_at, now)
+        topic_rows = self._resolve_topics(tenant, topics)
+        link_list = list(links)
+        for _, rel in link_list:
+            if rel not in RELATIONS:
+                raise StoreError(f"relation {rel!r} is not one of {', '.join(RELATIONS)}")
+        self._begin()
+        try:
+            cur = self.conn.execute(
+                "INSERT INTO memories (tenant, summary, body, confidence, created_at, updated_at, expires_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (tenant, summary, body, confidence, fmt(now), fmt(now), expiry),
+            )
+            mid = int(cur.lastrowid)
+            self.conn.executemany(
+                "INSERT INTO memory_topics (memory_id, topic_id) VALUES (?, ?)", [(mid, r["id"]) for r in topic_rows]
+            )
+            for target, rel in link_list:
+                self._link(tenant, mid, target, rel, now)
+            self._record_revision(mid, "create", None, now)
+            self._fts_upsert(mid)
+            self._commit()
+        except Exception:
+            self._rollback()
+            raise
+        return self.read_memory(tenant, mid, now=now)
+
+    def _get(self, tenant: str, memory_id: int) -> sqlite3.Row:
+        row = self.conn.execute("SELECT * FROM memories WHERE id = ? AND tenant = ?", (memory_id, tenant)).fetchone()
+        if row is None:
+            raise StoreError(f"memory {memory_id} does not exist; use search_memories to find ids")
+        return row
+
+    def _require_writable(self, row: sqlite3.Row) -> None:
+        if row["invalidated_at"]:
+            raise StoreError(
+                f"memory {row['id']} was invalidated at {row['invalidated_at']} ({row['invalidation_reason']}); "
+                "invalidated memories are frozen. Write a new memory instead."
+            )
+
+    def edit_memory(
+        self,
+        tenant: str,
+        memory_id: int,
+        old: str | None = None,
+        new: str | None = None,
+        replace_all: bool = False,
+        summary: str | None = None,
+        expires_at: str | None = None,
+        add_topics: Iterable[str] = (),
+        remove_topics: Iterable[str] = (),
+        note: str | None = None,
+        now: datetime | None = None,
+    ) -> dict:
+        now = now or utcnow()
+        row = self._get(tenant, memory_id)
+        self._require_writable(row)
+        body = row["body"]
+        changed = []
+        if old is not None or new is not None:
+            if old is None or new is None:
+                raise StoreError("old and new must be given together for an exact-string body edit")
+            if not old:
+                raise StoreError("old must not be empty")
+            count = body.count(old)
+            if count == 0:
+                raise StoreError("old text not found in body; read_memory and copy it exactly, including whitespace")
+            if count > 1 and not replace_all:
+                raise StoreError(f"old text appears {count} times; make it unique or pass replace_all=true")
+            body = validate_body(body.replace(old, new) if replace_all else body.replace(old, new, 1))
+            changed.append("body")
+        new_summary = row["summary"]
+        if summary is not None:
+            new_summary = validate_summary(summary)
+            changed.append("summary")
+        new_expiry = row["expires_at"]
+        if expires_at is not None:
+            new_expiry = parse_expiry(expires_at, now)
+            changed.append("expires_at")
+        add = [t.strip().lower() for t in add_topics if t.strip()]
+        remove = {t.strip().lower() for t in remove_topics if t.strip()}
+        if add or remove:
+            current = self._topic_names(memory_id)
+            final = [t for t in current if t not in remove] + [t for t in add if t not in current]
+            topic_rows = self._resolve_topics(tenant, final)  # enforces >= MIN and existence
+            changed.append("topics")
+        if not changed:
+            raise StoreError("nothing to change: give old/new, summary, expires_at, add_topics or remove_topics")
+        self._begin()
+        try:
+            self.conn.execute(
+                "UPDATE memories SET body = ?, summary = ?, expires_at = ?, updated_at = ?, revision = revision + 1 WHERE id = ?",
+                (body, new_summary, new_expiry, fmt(now), memory_id),
+            )
+            if add or remove:
+                self.conn.execute("DELETE FROM memory_topics WHERE memory_id = ?", (memory_id,))
+                self.conn.executemany(
+                    "INSERT INTO memory_topics (memory_id, topic_id) VALUES (?, ?)", [(memory_id, r["id"]) for r in topic_rows]
+                )
+            self._record_revision(memory_id, "edit:" + "+".join(changed), note, now)
+            self._fts_upsert(memory_id)
+            self._commit()
+        except Exception:
+            self._rollback()
+            raise
+        return self.read_memory(tenant, memory_id, now=now)
+
+    def append_memory(
+        self,
+        tenant: str,
+        memory_id: int,
+        text: str,
+        extend_expiry_to: str | None = None,
+        now: datetime | None = None,
+    ) -> dict:
+        now = now or utcnow()
+        row = self._get(tenant, memory_id)
+        self._require_writable(row)
+        addition = text.strip("\n")
+        if not addition.strip():
+            raise StoreError("text to append must not be empty")
+        body = validate_body(row["body"].rstrip("\n") + "\n\n" + addition)
+        expiry = row["expires_at"]
+        if extend_expiry_to is not None:
+            requested = parse_expiry(extend_expiry_to, now)
+            if requested is None or expiry is None or requested > expiry:
+                expiry = requested
+            # a shorter date is ignored: append only ever extends life
+        self._begin()
+        try:
+            self.conn.execute(
+                "UPDATE memories SET body = ?, expires_at = ?, updated_at = ?, revision = revision + 1 WHERE id = ?",
+                (body, expiry, fmt(now), memory_id),
+            )
+            self._record_revision(memory_id, "append", None, now)
+            self._fts_upsert(memory_id)
+            self._commit()
+        except Exception:
+            self._rollback()
+            raise
+        return self.read_memory(tenant, memory_id, now=now)
+
+    def invalidate_memory(
+        self,
+        tenant: str,
+        memory_id: int,
+        reason: str,
+        superseded_by: int | None = None,
+        now: datetime | None = None,
+    ) -> dict:
+        now = now or utcnow()
+        row = self._get(tenant, memory_id)
+        if row["invalidated_at"]:
+            raise StoreError(f"memory {memory_id} is already invalidated ({row['invalidation_reason']})")
+        reason = validate_reason(reason, "reason")
+        if superseded_by is not None:
+            if superseded_by == memory_id:
+                raise StoreError("a memory cannot supersede itself")
+            succ = self._get(tenant, superseded_by)
+            if succ["invalidated_at"]:
+                raise StoreError(f"superseded_by memory {superseded_by} is itself invalidated")
+        self._begin()
+        try:
+            self.conn.execute(
+                "UPDATE memories SET invalidated_at = ?, invalidation_reason = ?, superseded_by = ?, updated_at = ?,"
+                " revision = revision + 1 WHERE id = ?",
+                (fmt(now), reason, superseded_by, fmt(now), memory_id),
+            )
+            if superseded_by is not None:
+                self._link(tenant, superseded_by, memory_id, "supersedes", now)
+            self._record_revision(memory_id, "invalidate", reason, now)
+            self._commit()
+        except Exception:
+            self._rollback()
+            raise
+        return self.read_memory(tenant, memory_id, now=now)
+
+    # -- links --------------------------------------------------------------
+
+    def _link(self, tenant: str, from_id: int, to_id: int, relation: str, now: datetime) -> None:
+        if relation not in RELATIONS:
+            raise StoreError(f"relation {relation!r} is not one of {', '.join(RELATIONS)}")
+        if from_id == to_id:
+            raise StoreError("a memory cannot link to itself")
+        self._get(tenant, from_id)
+        self._get(tenant, to_id)
+        self.conn.execute(
+            "INSERT OR IGNORE INTO memory_links (from_id, to_id, relation, created_at) VALUES (?, ?, ?, ?)",
+            (from_id, to_id, relation, fmt(now)),
+        )
+
+    def link_memories(self, tenant: str, from_id: int, to_id: int, relation: str, now: datetime | None = None) -> dict:
+        now = now or utcnow()
+        self._begin()
+        try:
+            self._link(tenant, from_id, to_id, relation, now)
+            self._commit()
+        except Exception:
+            self._rollback()
+            raise
+        return {"from": from_id, "relation": relation, "to": to_id}
+
+    def _links_of(self, memory_id: int) -> list[dict]:
+        rows = self.conn.execute(
+            """
+            SELECT l.from_id, l.to_id, l.relation, m.summary AS other_summary, m.invalidated_at, m.expires_at
+            FROM memory_links l
+            JOIN memories m ON m.id = CASE WHEN l.from_id = ? THEN l.to_id ELSE l.from_id END
+            WHERE l.from_id = ? OR l.to_id = ?
+            ORDER BY l.created_at
+            """,
+            (memory_id, memory_id, memory_id),
+        ).fetchall()
+        out = []
+        for r in rows:
+            outbound = r["from_id"] == memory_id
+            out.append(
+                {
+                    "direction": "out" if outbound else "in",
+                    "relation": r["relation"],
+                    "id": r["to_id"] if outbound else r["from_id"],
+                    "summary": r["other_summary"],
+                }
+            )
+        return out
+
+    # -- memories: read -----------------------------------------------------
+
+    @staticmethod
+    def _status(row: sqlite3.Row, now: datetime) -> str:
+        if row["invalidated_at"]:
+            return "superseded" if row["superseded_by"] else "invalidated"
+        if row["expires_at"] and row["expires_at"] <= fmt(now):
+            return "expired"
+        return "active"
+
+    def read_memory(self, tenant: str, memory_id: int, include_history: bool = False, now: datetime | None = None) -> dict:
+        now = now or utcnow()
+        row = self._get(tenant, memory_id)
+        out = {
+            "id": row["id"],
+            "status": self._status(row, now),
+            "summary": row["summary"],
+            "topics": self._topic_names(memory_id),
+            "confidence": row["confidence"],
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+            "expires_at": row["expires_at"],
+            "revision": row["revision"],
+            "body": row["body"],
+            "links": self._links_of(memory_id),
+        }
+        if row["invalidated_at"]:
+            out["invalidated_at"] = row["invalidated_at"]
+            out["invalidation_reason"] = row["invalidation_reason"]
+            out["superseded_by"] = row["superseded_by"]
+        if include_history:
+            out["history"] = [
+                dict(r)
+                for r in self.conn.execute(
+                    "SELECT revision, change_kind, note, changed_at, summary, expires_at FROM memory_revisions"
+                    " WHERE memory_id = ? ORDER BY revision",
+                    (memory_id,),
+                )
+            ]
+        return out
+
+    def history(self, tenant: str, memory_id: int) -> list[dict]:
+        self._get(tenant, memory_id)
+        return [
+            dict(r)
+            for r in self.conn.execute(
+                "SELECT revision, change_kind, note, changed_at, summary, body, expires_at FROM memory_revisions"
+                " WHERE memory_id = ? ORDER BY revision",
+                (memory_id,),
+            )
+        ]
+
+    def search_memories(
+        self,
+        tenant: str,
+        query: str | None = None,
+        topics: Iterable[str] = (),
+        as_of: str | None = None,
+        include_expired: bool = False,
+        include_invalidated: bool = False,
+        scope: str = "summary",
+        expand: bool = False,
+        limit: int = 20,
+        now: datetime | None = None,
+    ) -> dict:
+        """Rank memories by summary + topics (bm25), filtered to what was valid at ``as_of``.
+
+        ``scope='full'`` also matches on body. ``expand`` adds one hop of linked
+        memories for the top hits (marked ``via``) so a result set reads like a
+        neighbourhood rather than a list.
+        """
+        now = now or utcnow()
+        at = parse_when(as_of, now) if as_of else now
+        at_s = fmt(at)
+        if scope not in ("summary", "full"):
+            raise StoreError("scope must be 'summary' or 'full'")
+        wanted = [t.strip().lower() for t in topics if t.strip()]
+        params: list = [tenant]
+        where = ["m.tenant = ?", "m.created_at <= ?"]
+        params.append(at_s)
+        if not include_expired:
+            where.append("(m.expires_at IS NULL OR m.expires_at > ?)")
+            params.append(at_s)
+        if not include_invalidated:
+            where.append("(m.invalidated_at IS NULL OR m.invalidated_at > ?)")
+            params.append(at_s)
+        if wanted:
+            placeholders = ",".join("?" for _ in wanted)
+            where.append(
+                f"m.id IN (SELECT mt.memory_id FROM memory_topics mt JOIN topics t ON t.id = mt.topic_id"
+                f" WHERE t.tenant = m.tenant AND t.name IN ({placeholders}))"
+            )
+            params.extend(wanted)
+        expr = fts_query(query) if query else ""
+        if expr:
+            weights = "10.0, 6.0, 0.0" if scope == "summary" else "10.0, 6.0, 1.0"
+            sql = (
+                f"SELECT m.*, bm25(memories_fts, {weights}) AS rank FROM memories_fts f"
+                " JOIN memories m ON m.id = f.rowid WHERE memories_fts MATCH ? AND "
+                + " AND ".join(where)
+                + " ORDER BY rank, m.updated_at DESC LIMIT ?"
+            )
+            rows = self.conn.execute(sql, [expr, *params, limit + 1]).fetchall()
+            if scope == "summary":
+                # bm25 weight 0 on body still lets a body-only hit through the MATCH; drop those.
+                rows = [r for r in rows if r["rank"] < 0]
+        else:
+            sql = "SELECT m.*, 0 AS rank FROM memories m WHERE " + " AND ".join(where) + " ORDER BY m.updated_at DESC LIMIT ?"
+            rows = self.conn.execute(sql, [*params, limit + 1]).fetchall()
+        truncated = len(rows) > limit
+        rows = rows[:limit]
+        results = [self._brief(r, at) for r in rows]
+        if expand and results:
+            seen = {r["id"] for r in results}
+            extra = []
+            for r in results[: min(5, len(results))]:
+                for link in self._links_of(r["id"]):
+                    if link["id"] in seen:
+                        continue
+                    seen.add(link["id"])
+                    other = self._get(tenant, link["id"])
+                    brief = self._brief(other, at)
+                    brief["via"] = {"id": r["id"], "relation": link["relation"], "direction": link["direction"]}
+                    extra.append(brief)
+            results.extend(extra)
+        return {
+            "as_of": at_s,
+            "query": expr or None,
+            "results": results,
+            "truncated": truncated,
+        }
+
+    def _brief(self, row: sqlite3.Row, at: datetime) -> dict:
+        links = self._links_of(row["id"])
+        return {
+            "id": row["id"],
+            "status": self._status(row, at),
+            "summary": row["summary"],
+            "topics": self._topic_names(row["id"]),
+            "confidence": row["confidence"],
+            "created_at": row["created_at"],
+            "expires_at": row["expires_at"],
+            "superseded_by": row["superseded_by"],
+            "link_count": len(links),
+        }
+
+    def expiring(self, tenant: str, within: str = "7d", now: datetime | None = None) -> list[dict]:
+        now = now or utcnow()
+        horizon = fmt(parse_when(within, now))
+        rows = self.conn.execute(
+            "SELECT * FROM memories WHERE tenant = ? AND invalidated_at IS NULL AND expires_at IS NOT NULL"
+            " AND expires_at <= ? ORDER BY expires_at",
+            (tenant, horizon),
+        ).fetchall()
+        return [self._brief(r, now) for r in rows]
+
+    # -- graph --------------------------------------------------------------
+
+    def graph(
+        self,
+        tenant: str,
+        topic: str | None = None,
+        memory_id: int | None = None,
+        depth: int = 1,
+        include_inactive: bool = False,
+        now: datetime | None = None,
+    ) -> dict:
+        """Return {nodes, edges, mermaid} for one of three views.
+
+        * no args:     topic graph (nodes = topics, edges = co-occurrence counts)
+        * topic:       that topic's memories plus their typed links and sibling topics
+        * memory_id:   BFS over typed links up to ``depth`` hops, with topic nodes attached
+        """
+        now = now or utcnow()
+        if topic and memory_id:
+            raise StoreError("give either topic or memory_id, not both")
+        nodes: dict[str, dict] = {}
+        edges: list[dict] = []
+
+        def add_topic_node(name: str, count: int | None = None) -> str:
+            key = f"topic:{name}"
+            nodes.setdefault(key, {"id": key, "kind": "topic", "label": name, **({"memory_count": count} if count is not None else {})})
+            return key
+
+        def add_memory_node(row: sqlite3.Row) -> str:
+            key = f"m{row['id']}"
+            nodes.setdefault(
+                key,
+                {
+                    "id": key,
+                    "kind": "memory",
+                    "label": row["summary"],
+                    "status": self._status(row, now),
+                    "created_at": row["created_at"],
+                    "expires_at": row["expires_at"],
+                },
+            )
+            return key
+
+        def active_clause() -> str:
+            return "" if include_inactive else " AND m.invalidated_at IS NULL AND (m.expires_at IS NULL OR m.expires_at > :now)"
+
+        if memory_id is None and topic is None:
+            for t in self.list_topics(tenant, now=now):
+                add_topic_node(t["name"], t["active_count"] if not include_inactive else t["memory_count"])
+            rows = self.conn.execute(
+                f"""
+                SELECT a.name AS a, b.name AS b, COUNT(*) AS n
+                FROM memory_topics x JOIN memory_topics y ON x.memory_id = y.memory_id AND x.topic_id < y.topic_id
+                JOIN topics a ON a.id = x.topic_id JOIN topics b ON b.id = y.topic_id
+                JOIN memories m ON m.id = x.memory_id
+                WHERE a.tenant = :tenant {active_clause()}
+                GROUP BY a.name, b.name ORDER BY n DESC, a.name, b.name
+                """,
+                {"tenant": tenant, "now": fmt(now)},
+            ).fetchall()
+            for r in rows:
+                edges.append({"from": f"topic:{r['a']}", "to": f"topic:{r['b']}", "relation": "co-occurs", "weight": r["n"]})
+        elif topic is not None:
+            slug = topic.strip().lower()
+            trow = self.conn.execute("SELECT id FROM topics WHERE tenant = ? AND name = ?", (tenant, slug)).fetchone()
+            if trow is None:
+                raise StoreError(f"topic '{slug}' does not exist; call list_topics")
+            root = add_topic_node(slug)
+            rows = self.conn.execute(
+                f"SELECT m.* FROM memories m JOIN memory_topics mt ON mt.memory_id = m.id"
+                f" WHERE mt.topic_id = :tid {active_clause()} ORDER BY m.created_at",
+                {"tid": trow["id"], "now": fmt(now)},
+            ).fetchall()
+            ids = set()
+            for r in rows:
+                key = add_memory_node(r)
+                ids.add(r["id"])
+                edges.append({"from": root, "to": key, "relation": "has"})
+                for other in self._topic_names(r["id"]):
+                    if other != slug:
+                        edges.append({"from": key, "to": add_topic_node(other), "relation": "in"})
+            self._append_links(tenant, ids, nodes, edges, add_memory_node, now)
+        else:
+            start = self._get(tenant, memory_id)
+            frontier = {start["id"]}
+            seen = {start["id"]}
+            add_memory_node(start)
+            for _ in range(max(0, depth)):
+                nxt = set()
+                for mid in frontier:
+                    for link in self._links_of(mid):
+                        if link["id"] not in seen:
+                            seen.add(link["id"])
+                            nxt.add(link["id"])
+                            add_memory_node(self._get(tenant, link["id"]))
+                frontier = nxt
+                if not frontier:
+                    break
+            self._append_links(tenant, seen, nodes, edges, add_memory_node, now, within=True)
+            for mid in seen:
+                for t in self._topic_names(mid):
+                    edges.append({"from": f"m{mid}", "to": add_topic_node(t), "relation": "in"})
+        return {"nodes": list(nodes.values()), "edges": edges, "mermaid": _mermaid(nodes, edges)}
+
+    def _append_links(
+        self, tenant: str, ids: set[int], nodes: dict, edges: list, add_memory_node, now: datetime, within: bool = False
+    ) -> None:
+        """Add typed-link edges touching ``ids``; ``within`` keeps only edges whose both ends are in ``ids``."""
+        if not ids:
+            return
+        placeholders = ",".join("?" for _ in ids)
+        rows = self.conn.execute(
+            f"SELECT from_id, to_id, relation FROM memory_links WHERE from_id IN ({placeholders}) OR to_id IN ({placeholders})",
+            [*ids, *ids],
+        ).fetchall()
+        for r in rows:
+            if within and not (r["from_id"] in ids and r["to_id"] in ids):
+                continue
+            for mid in (r["from_id"], r["to_id"]):
+                if f"m{mid}" not in nodes:
+                    add_memory_node(self._get(tenant, mid))
+            edges.append({"from": f"m{r['from_id']}", "to": f"m{r['to_id']}", "relation": r["relation"]})
+
+
+def _mermaid(nodes: dict[str, dict], edges: list[dict]) -> str:
+    def nid(key: str) -> str:
+        return re.sub(r"[^A-Za-z0-9_]", "_", key)
+
+    def esc(text: str) -> str:
+        return text.replace('"', "'")
+
+    lines = ["graph LR"]
+    for n in nodes.values():
+        label = n["label"]
+        if n["kind"] == "memory":
+            label = f"m{n['id'][1:]}: {label[:60]}" + ("…" if len(label) > 60 else "")
+            if n.get("status") != "active":
+                label += f" [{n['status']}]"
+            lines.append(f'    {nid(n["id"])}["{esc(label)}"]')
+        else:
+            count = n.get("memory_count")
+            lines.append(f'    {nid(n["id"])}(["{esc(label)}{f" ({count})" if count is not None else ""}"])')
+    for e in edges:
+        label = e["relation"]
+        if "weight" in e:
+            label += f" x{e['weight']}"
+        lines.append(f"    {nid(e['from'])} -->|{esc(label)}| {nid(e['to'])}")
+    return "\n".join(lines)
+
+
+def prime_catalog(store: Store, tenant: str, max_bytes: int = 4000) -> str:
+    """One line per topic for the server instructions; truncated to ``max_bytes``."""
+    lines = []
+    size = 0
+    for t in store.list_topics(tenant):
+        line = f"- {t['name']}: {t['description']} ({t['active_count']} active)"
+        size += len(line) + 1
+        if size > max_bytes:
+            lines.append("- … (more; call list_topics)")
+            break
+        lines.append(line)
+    return "\n".join(lines)

@@ -1,4 +1,138 @@
 # strict-memory-mcp
 
-An MCP server for durable, topic-governed memory. Implementation lands in the
-first pull request; see that PR for the design.
+An MCP server for durable memory with rules. It exists because a free-form
+notebook drifts: notes get duplicated, go stale silently, and cannot say *when*
+something was true. This server makes the model pay a little up front so that
+retrieval stays useful months later.
+
+## The policy
+
+Every memory:
+
+- starts with a **one-sentence summary** (15–240 chars, exactly one sentence);
+  this is what search ranks
+- has a Markdown **body** (up to 64 KB) for detail, evidence and caveats
+- belongs to **at least three topics** from a strict, model-curated topic list
+- gets a server-stamped **`created_at`**; the model may add an **`expires_at`**
+  (`2026-12-31`, `7d`, `2w`, `6m`, `1y`) for facts that go stale
+- carries a **confidence**: `observed`, `stated` (default) or `inferred`
+- is **never deleted**. `invalidate_memory` retires it with a mandatory reason
+  and an optional successor; every edit appends a revision row
+
+Every topic is created through `create_topic` with a **name**, a
+**description** and a **justification**. The server compares the new topic
+against the existing list (name similarity, shared words, description overlap)
+and refuses near-duplicates unless the justification names each of them and
+says what would belong here but not there. Topics are cheap to reuse and costly
+to fragment; the friction is on the fragmenting side.
+
+All policy constants live at the top of `store.py`.
+
+## Tools
+
+| tool | what |
+|---|---|
+| `list_topics(query?)` | the strict topic list with memory and active counts |
+| `create_topic(name, description, justification)` | add a topic; rejects near-duplicates unless justified |
+| `write_memory(summary, body, topics, expires_at?, confidence?, links?)` | create; `links` are `relation:id` strings |
+| `read_memory(memory_id, include_history?)` | full memory with status, links, optional revision log |
+| `search_memories(query?, topics?, as_of?, include_expired?, include_invalidated?, scope?, expand?, limit?)` | see below |
+| `edit_memory(memory_id, old?, new?, replace_all?, summary?, expires_at?, add_topics?, remove_topics?, note?)` | exact-string body edit and/or metadata change |
+| `append_memory(memory_id, text, extend_expiry_to?)` | add to the body; can only lengthen life |
+| `invalidate_memory(memory_id, reason, superseded_by?)` | retire; records a `supersedes` link from the successor |
+| `link_memories(from_id, to_id, relation)` | `supersedes`, `supports`, `contradicts`, `elaborates`, `depends-on`, `related` |
+| `expiring_memories(within?)` | active memories expiring inside the horizon, soonest first |
+| `memory_graph(topic?, memory_id?, depth?, include_inactive?)` | graph view as `{nodes, edges, mermaid}` |
+
+`--read-only` registers only the first, fourth, fifth, tenth and eleventh.
+
+### Search
+
+`search_memories` is FTS5 + bm25 over **summary and topic names** (body is
+weighted zero unless `scope="full"`). Free text is turned into prefix tokens
+joined by OR, so a whole question still ranks the best partial matches instead
+of matching nothing; `"quoted phrases"` are kept intact.
+
+It is time-aware. Every call has an `as_of` (default now) and returns only
+memories that were **valid at that moment**: created before it, not yet expired,
+not yet invalidated. `include_expired` / `include_invalidated` open the archive.
+Each hit reports a `status` (`active`, `expired`, `invalidated`, `superseded`),
+its `superseded_by`, and its `link_count`. `expand=true` adds one hop of linked
+memories for the top hits, each marked `via`, so a result set reads like a
+neighbourhood.
+
+### Graph
+
+`memory_graph` returns three shapes, all as node/edge JSON plus a Mermaid
+string the client can render:
+
+- no arguments: **topic map**, topics as nodes, edges weighted by how many
+  memories share both
+- `topic`: that topic's active memories, their typed links (including linked
+  memories outside the topic) and the sibling topics each memory is in
+- `memory_id` (+ `depth`): breadth-first over typed links, topic nodes attached
+
+### Durability
+
+SQLite in WAL mode with `synchronous=FULL`. Every write is one `BEGIN IMMEDIATE`
+transaction that rolls back whole on any failure. `memory_revisions` keeps the
+summary, body and expiry at every revision. Nothing is unlinked: invalidated
+memories are frozen (edit/append refuse) and remain readable by id.
+
+## Running
+
+```bash
+uv sync --extra dev
+uv run pytest
+uv run ruff check src tests
+
+# stdio (default)
+uv run strict-memory-mcp --db ~/ATLAS-GROUP/strict-memory-mcp/data/strict-memory.db
+# HTTP
+uv run strict-memory-mcp --http --host 127.0.0.1 --port 8104
+# print the registered tools and exit
+uv run strict-memory-mcp --db /tmp/x.db --list-tools
+```
+
+Flags and their environment equivalents: `--db` / `STRICT_MEMORY_DB`,
+`--read-only` / `STRICT_MEMORY_READ_ONLY`, `--multi-tenant` /
+`STRICT_MEMORY_MULTI_TENANT`, `--transport|--stdio|--http` /
+`STRICT_MEMORY_TRANSPORT`, `--host`, `--port`.
+
+## Multi-tenancy (ATLAS deployments)
+
+`--multi-tenant` adds a trailing `_atlas_user` parameter to every tool. The
+ATLAS backend fills it from the authenticated session and strips anything the
+model supplies. Topics **and** memories are namespaced per user; a call that
+arrives without the injection is refused rather than mapped to a shared tenant.
+Without the flag the parameter does not exist in any schema and the server is
+single-tenant.
+
+ATLAS `mcp.json` entry used on the host:
+
+```json
+"strict_memory": {
+  "command": [
+    "/home/garlan/ATLAS-GROUP/strict-memory-mcp/.venv/bin/strict-memory-mcp",
+    "--stdio", "--multi-tenant",
+    "--db", "/home/garlan/ATLAS-GROUP/strict-memory-mcp/data/strict-memory.db"
+  ],
+  "cwd": "/home/garlan/ATLAS-GROUP/strict-memory-mcp",
+  "transport": "stdio",
+  "groups": ["users"]
+}
+```
+
+## Design notes
+
+- **Summary-first ranking** is deliberate. The summary is the one field the
+  policy forces the model to write carefully, so it is the most reliable signal;
+  bodies are noisy and long.
+- **Topics are the graph's spine.** Explicit links are opt-in and sparse; topic
+  co-membership is dense and free, which is why the topic map and the `expand`
+  neighbourhood both lean on it.
+- **Expiry never shortens through `append`.** Appending is "I learned more",
+  which should not accidentally kill a fact; shortening is an explicit
+  `edit_memory(expires_at=...)`.
+- **Invalidation is the only removal.** A wrong memory is more useful frozen
+  with a reason and a successor than gone.
