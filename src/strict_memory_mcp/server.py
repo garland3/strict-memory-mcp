@@ -16,21 +16,32 @@ from .config import ServerConfig, get_config, is_configured
 from .store import Store, StoreError
 
 _INSTRUCTIONS = (
-    "Strict durable memory. Every memory is a one-sentence summary plus a Markdown body, belongs to at "
-    "least two topics from a strict topic list, is stamped with its creation time, may carry an expiry, "
-    "and is never deleted: invalidate_memory retires it (optionally naming a successor) and every change "
-    "keeps a revision. "
-    "Workflow: call list_topics first. If nothing fits, create_topic with a name, a description, and a "
-    "justification that explains why no existing topic covers it (the server rejects near-duplicates "
-    "unless the justification names them). Then write_memory with summary, body, and >=2 topics; add "
-    "expires_at for facts that go stale (e.g. '30d', '2026-12-31'). "
-    "search_memories ranks by summary and topic names (bm25; body only with scope='full') and is "
-    "time-aware: as_of returns what was valid at that moment; expand=true pulls in linked neighbours. "
-    "Use edit_memory for exact-string body edits, summary/expiry/topic changes; append_memory to add "
-    "facts (it can only extend expiry); link_memories to record supersedes/supports/contradicts/"
-    "elaborates/depends-on/related edges; memory_graph for a topic map, a topic's neighbourhood, or the "
-    "link graph around one memory (JSON + Mermaid). When a fact changes, write the new memory, then "
-    "invalidate the old one with superseded_by pointing at the new id."
+    "Strict durable memory. One memory = one fact: a one-sentence summary stating the claim (what search "
+    "ranks) plus a Markdown body holding evidence, context, caveats, and where the fact came from. Every "
+    "memory cites at least two topics from a strict list, is stamped by the server, may carry an expiry, and "
+    "is never deleted: invalidate_memory retires it with a reason (optionally naming a successor) and every "
+    "change keeps a revision. A starter topic set is seeded automatically on first use. "
+    "When to write: the user states a preference, a decision plus its reason, a stable fact about their "
+    "environment, a person or relationship, a recurring workflow, or a lesson learned after a failure. Do "
+    "not write: transient task state, anything derivable from files in the repo, secrets or credentials, or "
+    "duplicates — search before you write. "
+    "Expiry: durable facts (preferences, people, architecture) get none. Drifting environment state (ports, "
+    "versions, URLs, 'currently working on') gets 30d to 90d. Schedules and reminders get the date they are "
+    "about. When unsure, prefer an expiry: expiring_memories lists lapsing facts so they can be renewed. "
+    "Choose the change deliberately: edit_memory when the fact is the same but details changed; "
+    "append_memory when you learned more about the same fact (it can only extend expiry); when the fact "
+    "itself changed, write_memory a new one, then invalidate the old with superseded_by pointing at it; "
+    "invalidate with a reason when a memory was simply wrong. "
+    "Topics: reuse them. Call suggest_topics(text) on what you are about to write, then list_topics. "
+    "create_topic only when nothing fits, with a justification that names the near-duplicates and says what "
+    "would belong here but not there; names are general nouns (what it is about), never adjectives or "
+    "one-off task names. If topics drift, merge_topics(source, target, reason) repairs them. "
+    "Search: 1-3 distinctive words beat a full sentence; narrow with topics; as_of answers 'what did we "
+    "believe on <date>'; expand=true shows each hit's neighbourhood; scope='full' only when summaries did "
+    "not hit. Search is hybrid keyword + semantic when embeddings are configured. "
+    "Also: edit_memory does exact-string body replacement plus summary/expiry/topic changes; link_memories "
+    "records supersedes/supports/contradicts/elaborates/depends-on/related edges; memory_graph gives a topic "
+    "map or a link neighbourhood as JSON + Mermaid."
 )
 
 _MT_NOTE = (
@@ -102,10 +113,11 @@ def list_topics(
     query: Annotated[str | None, Field(description="Optional substring filter on name or description")] = None,
     _atlas_user: _AtlasUser = None,
 ) -> str:
-    """List the strict topic list with memory counts. Call this before writing a memory.
+    """List the strict topic list with memory counts. Call this before writing or changing anything.
 
-    Returns [{name, description, created_at, memory_count, active_count}]. Every memory must cite at
-    least two of these names; if none fit, use create_topic.
+    Returns [{name, description, created_at, memory_count, active_count}]. Every memory cites at least two
+    of these names; reuse them. If none fit what you are about to write, try suggest_topics(text) first,
+    then create_topic.
     """
     return _dump(get_store().list_topics(_tenant(_atlas_user), query))
 
@@ -123,10 +135,12 @@ def create_topic(
     ],
     _atlas_user: _AtlasUser = None,
 ) -> str:
-    """Add a topic to the strict list. Topics are cheap to reuse and costly to fragment, so the server
-    checks for near-duplicate names and descriptions and refuses unless the justification names them.
+    """Add a topic. Topics are cheap to reuse and costly to fragment, so the server refuses near-duplicate
+    names and descriptions unless the justification names each of them and says what would belong here but
+    not there.
 
-    Returns the created topic and the list of topics it was compared against.
+    Names are general nouns for what memories in it are about (e.g. 'atlas-deployment'), never adjectives
+    or one-off task names. Check suggest_topics(text) first.
     """
     return _dump(get_store().create_topic(_tenant(_atlas_user), name, description, justification))
 
@@ -151,8 +165,16 @@ def write_memory(
     ] = None,
     _atlas_user: _AtlasUser = None,
 ) -> str:
-    """Create a memory. Creation time is stamped by the server; the summary must be one sentence; at least
-    two existing topics are required. Returns the stored memory including its new id.
+    """Create a memory: one fact per memory. The summary is the claim (one sentence; search ranks it); the
+    body holds evidence, context, caveats, and where the fact came from; at least two existing topics are
+    required.
+
+    Write a memory when the user states a preference, a decision plus its reason, a stable fact about
+    their environment, a person or relationship, a recurring workflow, or a lesson learned after a
+    failure — and search first to avoid duplicates. Expiry: none for durable facts (preferences, people,
+    architecture); 30d-90d for drifting environment state (ports, versions, URLs, 'currently working on');
+    the date for schedules and reminders; when unsure, an expiry is safer than none. Creation time is
+    stamped by the server. Returns the stored memory including its new id.
     """
     parsed = []
     for item in links or []:
@@ -196,13 +218,13 @@ def search_memories(
     limit: Annotated[int, Field(ge=1, le=200)] = 20,
     _atlas_user: _AtlasUser = None,
 ) -> str:
-    """Find memories. Ranks by the one-sentence summary and topic names, filtered to what was valid as of a
-    moment (default now), so stale and retired facts stay out of the way unless asked for.
+    """Find memories. Ranks one-sentence summaries and topic names (hybrid keyword + semantic when embeddings
+    are configured), filtered to what was valid as of a moment (default now), so stale and retired facts
+    stay out of the way unless asked for.
 
-    Returns {as_of, query, results: [{id, status, summary, topics, created_at, expires_at, link_count, ...}], truncated}.
-    truncated refers to the primary hits; expanded neighbours are extra. Ranking always uses the current
-    text, but each hit's summary, expiry and status are reconstructed as of the requested moment.
-    Read a hit with read_memory. Tip: 1-3 distinctive words beat a full sentence.
+    Query with 1-3 distinctive words, not a full sentence. Narrow with topics. as_of asks 'what did we
+    believe on <date>'. expand=true adds one hop of linked neighbours for the top hits; scope='full' only
+    when summary-scoped search did not hit. Read a hit with read_memory.
     """
     return _dump(
         get_store().search_memories(
@@ -233,7 +255,9 @@ def edit_memory(
     _atlas_user: _AtlasUser = None,
 ) -> str:
     """Change a memory in place: exact-string body replacement (like a code editor's edit), and/or a new
-    summary, expiry, or topic set. Records a revision. Invalidated memories are frozen; write a new one.
+    summary, expiry, or topic set. Use this when the fact is the same but details changed. When the fact
+    itself changed, write a new memory and invalidate the old one with superseded_by instead. Records a
+    revision; invalidated memories are frozen.
     """
     return _dump(
         get_store().edit_memory(
@@ -258,7 +282,9 @@ def append_memory(
     extend_expiry_to: Annotated[str | None, Field(description="Optional later expiry; an earlier date is ignored")] = None,
     _atlas_user: _AtlasUser = None,
 ) -> str:
-    """Append text to a memory's body without rewriting it. Can only lengthen the memory's life, never shorten it."""
+    """Add text to a memory's body: use this when you learned more about the same fact, not when the fact
+    itself changed. Can only lengthen the memory's life, never shorten it.
+    """
     return _dump(get_store().append_memory(_tenant(_atlas_user), memory_id, text, extend_expiry_to=extend_expiry_to))
 
 
@@ -269,8 +295,9 @@ def invalidate_memory(
     superseded_by: Annotated[int | None, Field(description="Id of the memory that replaces it, if any")] = None,
     _atlas_user: _AtlasUser = None,
 ) -> str:
-    """Retire a memory. Nothing is deleted: it drops out of default search, keeps its history, and points at
-    its successor when superseded_by is given (a 'supersedes' link is recorded from the successor).
+    """Retire a memory. Use when the fact itself changed (after writing its successor, passed as superseded_by)
+    or when it was simply wrong (give the reason). Nothing is deleted: it drops out of default search,
+    keeps its history, and points at its successor (a 'supersedes' link is recorded from the successor).
     """
     return _dump(get_store().invalidate_memory(_tenant(_atlas_user), memory_id, reason, superseded_by=superseded_by))
 
@@ -282,7 +309,9 @@ def link_memories(
     relation: Annotated[str, Field(description="One of: " + ", ".join(storemod.RELATIONS))],
     _atlas_user: _AtlasUser = None,
 ) -> str:
-    """Record a typed edge between two memories (from -> to). Idempotent."""
+    """Record a typed edge between two memories (from -> to). Idempotent. Relations: supersedes (newer fact
+    replaces an older one), supports, contradicts, elaborates, depends-on, related.
+    """
     return _dump(get_store().link_memories(_tenant(_atlas_user), from_id, to_id, relation))
 
 
@@ -306,8 +335,8 @@ def memory_graph(
     _atlas_user: _AtlasUser = None,
 ) -> str:
     """Return a graph view as {nodes, edges, mermaid}. With no arguments: the topic map (topics as nodes,
-    edges weighted by how many memories share both). With topic: that neighbourhood. With memory_id: BFS
-    over typed links. The mermaid string can be shown to the user as-is.
+    edges weighted by how many memories share both). With topic: that topic's neighbourhood. With
+    memory_id: BFS over typed links. The mermaid string can be shown to the user as-is.
     """
     return _dump(
         get_store().graph(_tenant(_atlas_user), topic=topic, memory_id=memory_id, depth=depth, include_inactive=include_inactive)

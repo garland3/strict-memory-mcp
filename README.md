@@ -7,10 +7,10 @@ retrieval stays useful months later.
 
 ## The policy
 
-Every memory:
+Every memory is **one fact**:
 
-- starts with a **one-sentence summary** (15–240 chars, exactly one sentence);
-  this is what search ranks
+- starts with a **one-sentence summary** (15–240 chars, exactly one sentence)
+  stating the claim; this is what search ranks
 - has a Markdown **body** (up to 64 KB) for detail, evidence and caveats
 - belongs to **at least two topics** from a strict, model-curated topic list
 - gets a server-stamped **`created_at`**; the model may add an **`expires_at`**
@@ -27,6 +27,46 @@ says what would belong here but not there. Topics are cheap to reuse and costly
 to fragment; the friction is on the fragmenting side.
 
 All policy constants live at the top of `store.py`.
+
+## Using it well
+
+The server enforces the shape; this section is about judgment.
+
+**When to write.** A memory earns its place when the user states a preference,
+a decision *and its reason*, a stable fact about their environment, a person or
+relationship, a recurring workflow, or a lesson learned after a failure. Do
+not write transient task state, anything derivable from files in the repo,
+secrets or credentials, or duplicates — search before writing.
+
+**One memory, one fact.** The summary is the claim; the body holds the
+evidence, context, caveats, and where the fact came from. Splitting compound
+notes into one-fact memories keeps summaries rankable and expiry honest.
+
+**Expiry.** Durable facts (preferences, people, architecture) get none.
+Environment state that drifts — ports, versions, URLs, "currently working on"
+— gets 30–90 days. Schedules and reminders get the date they are about. When
+unsure, prefer an expiry: `expiring_memories` surfaces lapsing facts so they
+can be renewed rather than silently rotting.
+
+**Edit, append, or supersede.**
+`edit_memory` when the fact is the same but details changed;
+`append_memory` when you learned more about the same fact (it can only extend
+a life, never shorten one); when the fact itself changed, `write_memory` the
+new one, then `invalidate_memory` the old with `superseded_by` pointing at it;
+`invalidate_memory` with a reason when a memory was simply wrong.
+
+**Topics.** Reuse before you create: `suggest_topics(text)` proposes fits for
+what you are about to write, `list_topics` shows the list. `create_topic` only
+when nothing fits, with a justification that names the near-duplicates and
+says what would belong here but not there. Names are general nouns — what the
+memories are about — not adjectives or one-off task names. If the list drifts
+into fragments, `merge_topics(source, target, reason)` repairs it.
+
+**Search.** One to three distinctive words beat a full sentence. Narrow with
+`topics`. `as_of` answers "what did we believe on *\<date\>*". `expand=true`
+shows each hit's neighbourhood. `scope="full"` is for when summary-scoped
+search found nothing. Search is hybrid keyword + semantic when embeddings are
+configured.
 
 ## Tools
 
