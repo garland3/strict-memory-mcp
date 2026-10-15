@@ -1,0 +1,47 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "strict-memory-mcp"
+version = "0.1.0"
+description = "MCP server for strict, topic-governed durable memory backed by SQLite (FTS5 + graph links)."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+dependencies = [
+    "fastmcp>=3.1,<4",
+]
+
+[project.urls]
+Homepage = "https://github.com/garland3/strict-memory-mcp"
+
+[project.optional-dependencies]
+local = [
+    "fastembed>=0.7",
+]
+dev = [
+    "pytest>=8",
+    "pytest-asyncio>=0.24",
+    "ruff>=0.12",
+]
+
+[project.scripts]
+strict-memory-mcp = "strict_memory_mcp.__main__:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/strict_memory_mcp"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+
+[tool.ruff]
+line-length = 140
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["E501"]
