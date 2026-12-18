@@ -66,8 +66,8 @@ async def test_schema_has_no_tenant_param_in_single_tenant_mode():
             "expiring_memories", "memory_graph",
         }
         for t in tools.values():
-            assert "_atlas_user" not in t.inputSchema.get("properties", {}), t.name
-        assert tools["write_memory"].inputSchema["required"] == ["summary", "body", "topics"]
+            assert "_atlas_user" not in t.input_schema.get("properties", {}), t.name
+        assert tools["write_memory"].input_schema["required"] == ["summary", "body", "topics"]
 
 
 async def test_tools_over_client_round_trip():

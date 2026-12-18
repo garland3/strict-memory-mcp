@@ -31,10 +31,10 @@ def seed(user):
 async def test_schema_carries_tenant_param():
     async with Client(server.mcp) as c:
         for t in await c.list_tools():
-            props = t.inputSchema["properties"]
+            props = t.input_schema["properties"]
             assert "_atlas_user" in props, t.name
             assert "do not supply" in props["_atlas_user"]["description"]
-            assert "_atlas_user" not in t.inputSchema.get("required", [])
+            assert "_atlas_user" not in t.input_schema.get("required", [])
     assert "Multi-tenant mode is on" in server.mcp.instructions
 
 
